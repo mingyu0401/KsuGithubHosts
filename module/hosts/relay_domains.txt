@@ -1,0 +1,41 @@
+# ============================================================
+#  中继模式域名清单
+#  中继启用时，这些域名会在 hosts 中被指向 127.0.0.1，
+#  由本地中继读取 TLS SNI / HTTP Host 后用 DoH 实时解析真实 IP。
+#  因此这里只写域名，不写 IP —— IP 由中继动态选优，无需维护。
+#
+#  每日更新仍会同步上游 ineo6/hosts 的域名集合（见 lib/update.sh），
+#  新增域名会自动并入本清单。
+# ============================================================
+github.com
+api.github.com
+codeload.github.com
+gist.github.com
+github.io
+github.community
+githubstatus.com
+raw.githubusercontent.com
+raw.github.com
+media.githubusercontent.com
+objects.githubusercontent.com
+avatars.githubusercontent.com
+avatars0.githubusercontent.com
+avatars1.githubusercontent.com
+avatars2.githubusercontent.com
+avatars3.githubusercontent.com
+avatars4.githubusercontent.com
+avatars5.githubusercontent.com
+camo.githubusercontent.com
+user-images.githubusercontent.com
+favicons.githubusercontent.com
+desktop.githubusercontent.com
+central.github.com
+github.githubassets.com
+copilot-proxy.githubusercontent.com
+github.map.fastly.net
+github.global.ssl.fastly.net
+github-cloud.s3.amazonaws.com
+github-com.s3.amazonaws.com
+github-production-release-asset-2e65be.s3.amazonaws.com
+github-production-user-asset-6210df.s3.amazonaws.com
+github-production-repository-file-5c1aeb.s3.amazonaws.com

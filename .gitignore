@@ -1,0 +1,13 @@
+# 运行时产物（不纳入版本控制）
+module/hosts/merged_hosts
+module/hosts/system_hosts.bak
+module/state/*
+!module/state/.gitkeep
+module/logs/*
+!module/logs/.gitkeep
+module/update
+*.zip
+
+# 构建产物
+relay_src/access_relay
+relay_src/*.test

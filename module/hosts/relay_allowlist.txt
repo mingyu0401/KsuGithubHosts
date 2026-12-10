@@ -1,0 +1,47 @@
+# ============================================================
+#  中继域名白名单
+#
+#  中继只会转发这里列出的域名，其余一律拒绝（拒绝发生在 DNS 解析之前）。
+#  这样中继就只服务 GitHub，不会变成设备上的通用出网代理。
+#
+#  语法：
+#    github.com                  精确匹配
+#    *.githubusercontent.com     通配后缀，同时匹配裸域 githubusercontent.com
+#    *                           允许全部（不推荐，等同于关闭白名单）
+#    # 开头为注释，支持行尾注释
+#
+#  注意：本文件由模块的 relay_domains.txt 生成，请勿手改。
+#        若要增删域名，改 hosts/relay_domains.txt 后重新执行 apply_now.sh。
+# ============================================================
+github.com
+api.github.com
+codeload.github.com
+gist.github.com
+github.io
+github.community
+githubstatus.com
+raw.githubusercontent.com
+raw.github.com
+media.githubusercontent.com
+objects.githubusercontent.com
+avatars.githubusercontent.com
+avatars0.githubusercontent.com
+avatars1.githubusercontent.com
+avatars2.githubusercontent.com
+avatars3.githubusercontent.com
+avatars4.githubusercontent.com
+avatars5.githubusercontent.com
+camo.githubusercontent.com
+user-images.githubusercontent.com
+favicons.githubusercontent.com
+desktop.githubusercontent.com
+central.github.com
+github.githubassets.com
+copilot-proxy.githubusercontent.com
+github.map.fastly.net
+github.global.ssl.fastly.net
+github-cloud.s3.amazonaws.com
+github-com.s3.amazonaws.com
+github-production-release-asset-2e65be.s3.amazonaws.com
+github-production-user-asset-6210df.s3.amazonaws.com
+github-production-repository-file-5c1aeb.s3.amazonaws.com

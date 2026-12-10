@@ -1,0 +1,65 @@
+# GitHub Hosts 加速模块配置文件
+# 修改后保存即可生效（守护进程会在下一轮读取；手动更新请执行 action.sh）
+
+# 是否启用 hosts 覆盖挂载（1=启用 0=停用，停用时只卸载挂载，不删除任何文件）
+MOUNT_ENABLE=1
+
+# 是否启用每日定时更新（1=启用 0=停用）
+UPDATE_ENABLE=1
+
+# 每日固定更新时间，24 小时制 HH:MM
+UPDATE_TIME=04:30
+
+# 开机/守护进程启动时，若距离上次成功更新超过该天数则立即补更新一次（0=不补）
+BOOT_UPDATE_IF_OLDER_DAYS=1
+
+# 单个下载源超时秒数
+SOURCE_TIMEOUT=25
+
+# 校验：至少需要多少条有效 hosts 记录才算下载成功
+MIN_ENTRY_COUNT=20
+
+# 是否追加自定义规则文件 hosts/custom_hosts.txt（1=启用 0=停用）
+CUSTOM_HOSTS_ENABLE=1
+
+# 检测到其他模块也挂载了 /system/etc/hosts 时：
+#   1 = 接管（先卸载对方的挂载，再挂载本模块）
+#   0 = 不接管，仅在日志中告警
+CONFLICT_TAKEOVER=1
+
+# ---- 与其他 hosts 模块（如去广告模块）共存 ----
+#   merge   = 叠加：读取对方当前生效的 hosts 作为基底，再追加本模块规则。
+#             双方功能同时生效（去广告规则保留 + GitHub 加速生效）。推荐。
+#   replace = 独占：本模块规则 + 系统原始 hosts，会顶掉对方的规则。
+#   auto    = 检测到其他 hosts 模块时用 merge，否则用 replace
+COEXIST_MODE=auto
+
+# 叠加模式下等待其他模块内容稳定的超时秒数
+COEXIST_WAIT_SECONDS=60
+
+# 守护进程轮询间隔秒数（同时用于挂载自愈检查）
+DAEMON_INTERVAL=300
+
+# ---- 本地中继（解决自带 DoH 的浏览器绕过 hosts 的问题）----
+# 工作方式：hosts 把目标域名指向 127.0.0.1，本地中继在 127.0.0.1:80/443 监听，
+# 从 TLS SNI / HTTP Host 取出真实域名，用 DoH+UDP DNS 解析出真实 IP，
+# 并发探测多个候选 IP 选最快且有响应的那个，端到端转发（不装证书、不解密）。
+# 1 = 启用中继；0 = 停用（此时 hosts 规则应改回直接指向真实 IP）
+RELAY_ENABLE=1
+
+# 中继监听地址（一般无需修改）
+RELAY_HTTP=127.0.0.1:80
+RELAY_HTTPS=127.0.0.1:443
+
+# 中继日志是否记录每条连接（1=详细 0=精简）
+RELAY_VERBOSE=1
+
+# 域名白名单：中继只转发 hosts/relay_domains.txt 中列出的域名，
+# 其余在 DNS 解析之前即拒绝，避免中继变成设备上的通用出网代理。
+# 白名单文件由模块自动生成，无需手改。
+#   1 = 启用白名单（推荐）
+#   0 = 停用，中继转发所有域名（等同开放代理，不建议）
+RELAY_ALLOWLIST_ENABLE=1
+
+# 日志文件最大保留字节数（超出则清空重写）
+LOG_MAX_BYTES=524288

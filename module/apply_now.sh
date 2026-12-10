@@ -1,0 +1,63 @@
+#!/system/bin/sh
+# ============================================================
+#  免重启立即生效脚本
+#  用法（在设备 root shell 中）：
+#    sh /data/adb/modules/github_hosts_boost/apply_now.sh
+#  作用：启动中继、生成合并 hosts 并 bind 挂载，不重启设备
+# ============================================================
+
+MODDIR="${0%/*}"
+[ "$MODDIR" = "$0" ] && MODDIR="."
+. "$MODDIR/lib/common.sh"
+
+chmod 0755 "$MODDIR/bin/access_relay" 2>/dev/null
+
+echo "=== GitHub Hosts 加速：免重启应用 ==="
+
+# ---- 中继必须先启动 ----
+# hosts 会把域名指向 127.0.0.1，中继未起时所有请求都会失败。
+if [ "$(conf_get RELAY_ENABLE 1)" = "1" ]; then
+  echo ""
+  echo "[1/3] 启动本地中继 ..."
+  if start_relay; then
+    echo "      中继已启动，监听 $(conf_get RELAY_HTTP 127.0.0.1:80) / $(conf_get RELAY_HTTPS 127.0.0.1:443)"
+    if relay_selftest api.github.com; then
+      echo "      自检通过：api.github.com 经中继可达"
+    else
+      echo "      [警告] 中继自检失败，可能影响访问，详见 $RELAY_LOG"
+    fi
+  else
+    echo "      [失败] 中继启动失败，详见 $LOG_FILE"
+    echo "      建议把 conf/config.prop 中 RELAY_ENABLE 改为 0 以回退到直连模式"
+    exit 1
+  fi
+else
+  echo ""
+  echo "[1/3] 中继已禁用（RELAY_ENABLE=0），使用 hosts 直连模式"
+fi
+
+echo ""
+echo "[2/3] 生成合并 hosts ..."
+backup_system_hosts
+build_merged || { echo "[失败] 合并 hosts 失败"; exit 1; }
+
+echo ""
+echo "[3/3] 挂载 ..."
+if mount_hosts; then
+  echo "[成功] hosts 已覆盖生效（未重启）"
+  echo ""
+  echo "当前生效记录数：$(grep -cE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+' "$SYS_HOSTS" 2>/dev/null | tr -d ' ')"
+  echo ""
+  echo "解析验证："
+  for d in github.com raw.githubusercontent.com codeload.github.com api.github.com; do
+    printf "  %-32s " "$d"
+    ping -c 1 -W 2 "$d" 2>&1 | head -1 | awk '{print $3}'
+  done
+  if [ "$(conf_get RELAY_ENABLE 1)" = "1" ]; then
+    echo ""
+    echo "  （中继模式下解析到 127.0.0.1 属于正常，真实 IP 由中继按 SNI 动态解析）"
+  fi
+else
+  echo "[失败] 挂载失败，详见 $LOG_FILE"
+  exit 1
+fi
