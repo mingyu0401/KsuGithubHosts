@@ -1,0 +1,15 @@
+# 脚本与配置文件必须保持 LF，CRLF 会导致设备上无法执行
+* text=auto eol=lf
+*.sh text eol=lf
+*.prop text eol=lf
+*.txt text eol=lf
+*.md text eol=lf
+*.go text eol=lf
+*.mod text eol=lf
+*.json text eol=lf
+update-binary text eol=lf
+updater-script text eol=lf
+
+# 二进制文件不做行尾转换
+*.zip binary
+module/bin/access_relay binary
