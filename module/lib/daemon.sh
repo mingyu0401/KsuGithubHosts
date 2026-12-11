@@ -80,7 +80,15 @@ while true; do
       start_relay >/dev/null 2>&1
       relay_log_rotate
     elif ! relay_args_match; then
-      log "检测到中继参数与配置不一致，重启以应用配置"
+      # 区分两种「看起来还在跑」：
+      #   · 心跳文件不刷新 = 进程假活（监听 socket 还在但不再 accept），
+      #     此时所有指向它的域名都会转圈到超时；
+      #   · 心跳正常 = 参数/输入文件过期，重启才能让新配置生效。
+      if ! relay_heartbeat_fresh 45; then
+        log "中继心跳停止（进程假活），强制重启"
+      else
+        log "检测到中继参数与配置不一致，重启以应用配置"
+      fi
       start_relay >/dev/null 2>&1
       relay_log_rotate
     fi

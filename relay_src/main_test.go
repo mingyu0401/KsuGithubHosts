@@ -874,7 +874,7 @@ func TestDialPinnedUsesBoundAddressInOrder(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte("ok"))
+				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x05}, []byte("ok")...))
 			}(conn)
 		}
 	}()
@@ -918,7 +918,7 @@ func TestDialPinnedSkipsDenied(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte("ok"))
+				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x05}, []byte("ok")...))
 			}(conn)
 		}
 	}()
@@ -953,7 +953,7 @@ func TestRelayNonOptimalSkipsResolution(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte("served-by-pinned-upstream"))
+				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x05}, []byte("served-by-pinned-upstream")...))
 			}(conn)
 		}
 	}()
@@ -980,13 +980,19 @@ func TestRelayNonOptimalSkipsResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = client.SetReadDeadline(time.Now().Add(8 * time.Second))
-	buf := make([]byte, 32)
-	n, err := client.Read(buf)
-	if err != nil {
-		t.Fatalf("expected the pinned upstream to respond, got %v", err)
+	// probeUpstream 会把验证用的 TLS record header 一起交给转发逻辑，
+	// 所以客户端第一次 Read 拿到的是那 5 个字节，payload 在它后面。
+	var got []byte
+	tmp := make([]byte, 64)
+	for {
+		n, rerr := client.Read(tmp)
+		got = append(got, tmp[:n]...)
+		if rerr != nil || strings.Contains(string(got), "served-by-pinned-upstream") {
+			break
+		}
 	}
-	if !strings.Contains(string(buf[:n]), "served-by-pinned-upstream") {
-		t.Fatalf("unexpected upstream payload: %q", string(buf[:n]))
+	if !strings.Contains(string(got), "served-by-pinned-upstream") {
+		t.Fatalf("unexpected upstream payload: %q", string(got))
 	}
 	if resolveCalls != 0 {
 		t.Fatalf("non-optimal mode must not resolve, resolver called %d time(s)", resolveCalls)

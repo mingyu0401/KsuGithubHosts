@@ -28,10 +28,30 @@ const (
 	maxTLSMessage = 128 * 1024
 	maxHTTPHeader = 64 * 1024
 
-	maxUpstreamCandidates    = 6
-	upstreamFirstByteTimeout = 6 * time.Second
-	badIPDuration            = 3 * time.Minute
-	goodIPDuration           = 10 * time.Minute
+	maxUpstreamCandidates = 6
+
+	// 上游 TLS 首包等待时间。
+	// ServerHello 正常在几十毫秒内到达，跨境链路也很少超过 1 秒。
+	// 原来设 6 秒，遇到「TCP 能连、TLS 被阻断」的地址时，每个地址都要等满 6 秒；
+	// 一个域名绑 8 个地址就是 48 秒，客户端早就超时了（浏览器报「响应时间过长」）。
+	// 收紧到 1.5 秒是为了在 10 秒预算内能轮换到 6 个以上地址 ——
+	// 实测本网络对被封域名是「高频随机丢包 + TLS 阻断」，单地址命中率很低，
+	// 快速轮换比死等一个地址更有机会碰到能用的那条。
+	upstreamFirstByteTimeout = 1500 * time.Millisecond
+
+	// 严格绑定模式的单次请求总预算。
+	// 按顺序试地址，但累计耗时超过这个值就放弃并返回错误，
+	// 避免「每个地址都卡满超时」把客户端拖死（实测 8 个地址 × 6 秒 = 48 秒）。
+	// 10 秒足够试过 4 个候选地址并落到能用的那个，客户端也还能接受。
+	pinnedDialBudget = 10 * time.Second
+
+	badIPDuration  = 3 * time.Minute
+	goodIPDuration = 10 * time.Minute
+
+	// 心跳间隔：进程正常时每 15 秒刷新一次 alive 文件。
+	// 进程卡死（goroutine 停摆、被系统冻结）时文件停止更新，
+	// 守护进程据此在 45 秒内发现并重启 —— 只看进程在不在是查不出这种状态的。
+	aliveInterval = 15 * time.Second
 
 	// TLS record header：ContentType(1) + Version(2) + Length(2)
 	tlsRecordHeaderLen      = 5
@@ -512,6 +532,9 @@ func main() {
 		"share one local address: browsers reuse an existing HTTP/2 connection for another host that "+
 		"resolves to the same IP when the certificate covers both, and the request then reaches the "+
 		"wrong upstream (e.g. \"Fastly error: unknown domain\")")
+	aliveFile := flag.String("alive", "", "heartbeat file, rewritten every 15s while the process is healthy; "+
+		"the module's daemon restarts the relay when the file stops being updated (a wedged process still "+
+		"holds its listening sockets, so checking that the PID exists is not enough)")
 
 	// hosts 优选模式（实验性）：一次性离线测速，产出新的绑定表后退出。
 	// 不监听端口、不转发流量，与中继运行模式互斥。
@@ -600,6 +623,27 @@ func main() {
 		}
 		relay.pinned = pinned
 		log.Printf("non-optimal mode: %d domain(s) strictly bound to fixed addresses", pinned.Len())
+	}
+
+	// 心跳文件：进程活着且 goroutine 调度正常时才会被刷新。
+	//
+	// 为什么需要：实测出现过中继「进程还在、监听 socket 还在、就是不再 accept」
+	// 的状态（voluntary_ctxt_switches 停在个位数，SIGCONT 也叫不醒）。
+	// 这种状态下 hosts 依然指向它，所有 GitHub 域名都会转到超时，
+	// 而按 PID/命令行判断「中继在跑」的检查完全看不出来。
+	// 守护进程改为看这个文件的 mtime，超过 45 秒没更新就重启中继。
+	if *aliveFile != "" {
+		beat := func() {
+			_ = os.WriteFile(*aliveFile, []byte(fmt.Sprintf("%d\n", time.Now().Unix())), 0o644)
+		}
+		beat()
+		go func() {
+			ticker := time.NewTicker(aliveInterval)
+			defer ticker.Stop()
+			for range ticker.C {
+				beat()
+			}
+		}()
 	}
 
 	type listenerConfig struct {
@@ -1136,6 +1180,7 @@ func orderPinnedCandidates(domain string, ips []net.IP) []net.IP {
 
 func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, allowPrivate bool, denied *DeniedIPs, domain string) (net.Conn, error) {
 	var lastErr error
+	deadline := time.Now().Add(pinnedDialBudget)
 	for _, ip := range orderPinnedCandidates(domain, ips) {
 		if !validUpstreamIP(ip, allowPrivate) {
 			continue
@@ -1143,25 +1188,29 @@ func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, all
 		if denied.Denies(domain, ip.String()) {
 			continue
 		}
-		address := net.JoinHostPort(ip.String(), strconv.Itoa(port))
-		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-		conn, err := dialer.DialContext(ctx, "tcp", address)
+		// 预算用完就别再往下试了。绑定表里可能有七八个地址，
+		// 若全部处于「TCP 通、TLS 无响应」状态，逐个等超时会让客户端
+		// 一直转圈（浏览器表现为「响应时间过长」）。
+		if time.Now().After(deadline) {
+			if lastErr == nil {
+				lastErr = errors.New("pinned dial budget exhausted")
+			}
+			break
+		}
+
+		// 关键：不能只判断 TCP 是否连上。
+		// 本网络对 GitHub 的封锁会从「屏蔽 IP」升级成「阻断 TLS 握手」：
+		// TCP 三次握手照常完成，客户端发完 ClientHello 后上游一个字节都不回。
+		// 只做 dial 会把这个地址判成「可用」，于是客户端的握手字节被转过去后
+		// 双方一起干等，用户看到的就是长时间转圈。
+		// probeUpstream 会读回 TLS record header 并区分 Handshake / Alert，
+		// 只有真的回了 ServerHello 才算这个地址能用。
+		conn, err := probeUpstream(ctx, ip, port, initial)
 		if err != nil {
-			// 连不上就记 3 分钟，期间不再重复白等 —— 实测一批 GitHub 边缘
-			// 地址会同时被 TCP 屏蔽，每次请求都从头试一遍会把页面拖到超时。
+			// 连不上或 TLS 不通都记 3 分钟，期间不再重复白等。
 			blacklist(domain, ip)
 			lastErr = fmt.Errorf("%s: %w", ip, err)
 			continue
-		}
-		if len(initial) > 0 {
-			_ = conn.SetDeadline(time.Now().Add(upstreamFirstByteTimeout))
-			if _, err = conn.Write(initial); err != nil {
-				conn.Close()
-				blacklist(domain, ip)
-				lastErr = fmt.Errorf("%s: %w", ip, err)
-				continue
-			}
-			_ = conn.SetDeadline(time.Time{})
 		}
 		markGood(domain, ip)
 		return conn, nil

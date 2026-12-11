@@ -27,6 +27,8 @@ RELAY_ALLOWLIST="$HOSTS_DIR/relay_allowlist.txt"
 RELAY_DENY_IPS="$HOSTS_DIR/relay_deny_ips.txt"
 RELAY_PINNED_IPS="$HOSTS_DIR/relay_pinned_ips.txt"
 RELAY_VHOST="$HOSTS_DIR/relay_vhost.txt"
+# 心跳文件：中继每 15 秒刷新一次，守护进程用它的 mtime 判断进程是否「假活」。
+RELAY_ALIVE="$STATE_DIR/relay.alive"
 
 # ---- 由 relay_domains.txt 生成中继白名单 ----
 # 白名单与 hosts 中继域名必须保持一致，否则会出现「hosts 指向中继、
@@ -111,6 +113,23 @@ relay_alive() {
   [ -n "$_found" ]
 }
 
+# ---- 心跳是否新鲜 ----
+# 中继每 15 秒刷新一次 relay.alive 的 mtime，所以「文件在 N 秒内更新过」
+# 就说明进程不但在，而且 goroutine 还在正常调度。
+# 这是唯一能查出「进程假活」的手段：这种状态下 PID、命令行、监听 socket
+# 全都正常，但它不再 accept 任何连接，hosts 指向它的域名一律超时。
+relay_heartbeat_fresh() {
+  _rh_max="${1:-45}"
+  [ -f "$RELAY_ALIVE" ] || return 1
+  # mtime 与当前时间都取自系统时钟，同源相减，不受时区/时制调整影响。
+  _rh_t="$(stat -c '%Y' "$RELAY_ALIVE" 2>/dev/null | tr -d ' ')"
+  _rh_now="$(date +%s 2>/dev/null | tr -d ' ')"
+  case "$_rh_t" in ''|*[!0-9]*) return 1 ;; esac
+  # 取不到当前时间时不误杀（宁可多留一个坏进程，也别把好进程重启）。
+  case "$_rh_now" in ''|*[!0-9]*) return 0 ;; esac
+  [ $((_rh_now - _rh_t)) -le "$_rh_max" ]
+}
+
 # ---- 读某个中继进程的启动参数 ----
 relay_cmdline() {
   [ -n "$1" ] || return 1
@@ -148,6 +167,14 @@ relay_args_match() {
     return 1
   fi
 
+  # 心跳新鲜度：进程存在 ≠ 进程在工作。
+  # 实测中继会进入「监听 socket 还在、但不再 accept 任何连接」的状态
+  # （日志停在一分钟前，上下文切换停在个位数），按 PID/命令行看完全正常。
+  # 心跳文件超过 45 秒没刷新（15 秒一次，容忍三次漏拍）就判为不健康。
+  if relay_alive; then
+    relay_heartbeat_fresh 45 || return 1
+  fi
+
   _want_vhost=0
   [ -s "$RELAY_VHOST" ] && _want_vhost=1
   for _p in $(relay_pids); do
@@ -158,6 +185,12 @@ relay_args_match() {
     esac
     case "$_cmd" in
       *"-pinned $RELAY_PINNED_IPS"*) : ;;
+      *) return 1 ;;
+    esac
+    # 老版本二进制没有 -alive，顺带把它当作「需要重启」的信号，
+    # 这样升级后第一次检查就会把新二进制换上去。
+    case "$_cmd" in
+      *"-alive $RELAY_ALIVE"*) : ;;
       *) return 1 ;;
     esac
     if [ "$_want_vhost" = "1" ]; then
@@ -262,12 +295,26 @@ kill_all_relays() {
   # 0.1 秒一轮：旧进程通常在几十毫秒内退出，
   # 固定 sleep 1 会让每次重启白等将近 1 秒。
   _w=0
-  while [ "$_w" -lt 300 ]; do
+  while [ "$_w" -lt 20 ]; do
     [ -z "$(relay_pids)" ] && return 0
     sleep 0.1
     _w=$((_w + 1))
   done
-  log "警告：旧中继进程 30 秒内未退出"
+
+  # 还没退出说明它不响应 SIGTERM：典型是被 SIGSTOP 冻住的「假活」进程，
+  # 信号只会排队、永远送不到。这种进程仍然占着全部监听端口，不发 SIGKILL
+  # 就会让后续 start_relay 一直卡在「端口被占用」而拒绝启动 ——
+  # 实测过：心跳检测正确发现了假活，但重启没成功，GitHub 一直不通。
+  for _p in $(relay_pids); do
+    kill -9 "$_p" 2>/dev/null
+  done
+  _w=0
+  while [ "$_w" -lt 100 ]; do
+    [ -z "$(relay_pids)" ] && return 0
+    sleep 0.1
+    _w=$((_w + 1))
+  done
+  log "警告：旧中继进程 12 秒内未退出（已尝试 SIGKILL）"
   return 1
 }
 
@@ -302,6 +349,12 @@ start_relay() {
 
   _args="-http $_http -https $_https"
   [ "$(conf_get RELAY_VERBOSE 1)" = "1" ] && _args="$_args -verbose"
+
+  # 心跳文件：中继每 15 秒刷新一次 mtime。
+  # 进程还在但 goroutine 停摆时这个文件会停止更新，守护进程据此重启，
+  # 单看 PID 是否存在查不出这种「假活」状态。
+  rm -f "$RELAY_ALIVE" 2>/dev/null
+  _args="$_args -alive $RELAY_ALIVE"
 
   # 域名白名单：必须先生成，否则中继会因找不到文件而拒绝启动。
   # 白名单不可用时宁可失败，也不能退回「放行全部」的开放代理模式。
@@ -411,6 +464,7 @@ start_relay() {
 # ---- 停止中继 ----
 stop_relay() {
   kill_all_relays
+  rm -f "$RELAY_ALIVE" 2>/dev/null
   log "中继已停止"
   return 0
 }

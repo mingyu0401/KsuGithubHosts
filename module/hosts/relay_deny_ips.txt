@@ -38,3 +38,7 @@ codeload.github.com 185.199.108.133
 codeload.github.com 185.199.109.133
 codeload.github.com 185.199.110.133
 codeload.github.com 185.199.111.133
+
+# github.com 的 Azure 前置节点：TLS 能握手，但 HTTP 层直接回 400
+# （该节点不服务 github.com）。留着它只会把 400 错误页送到浏览器。
+github.com 20.205.243.168

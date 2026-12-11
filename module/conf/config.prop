@@ -38,11 +38,14 @@ SELECTED_SOURCES=github520
 
 # 优选引擎参数
 #   OPTIMIZE_ROUNDS        每个候选测几轮 TCP 握手，取中位数
-#   OPTIMIZE_TIMEOUT       单次尝试超时（秒）
+#   OPTIMIZE_TIMEOUT       单次尝试超时（秒）。正常 TLS 首包在 1 秒内，
+#                          设太大时遇到「TCP 通但 TLS 被阻断」的地址会白等。
 #   OPTIMIZE_CONCURRENCY   同时测多少个候选
+#   OPTIMIZE_TOTAL_TIMEOUT 整个优选任务的总超时（秒），0 表示不限制
 OPTIMIZE_ROUNDS=3
-OPTIMIZE_TIMEOUT=5
+OPTIMIZE_TIMEOUT=3
 OPTIMIZE_CONCURRENCY=6
+OPTIMIZE_TOTAL_TIMEOUT=180
 
 # 单个下载源超时秒数
 SOURCE_TIMEOUT=25

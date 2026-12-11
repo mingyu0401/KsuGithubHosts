@@ -331,7 +331,16 @@ collapse_pinned() {
     {
       d = $1
       if (!(d in seen)) { seen[d] = 1; order[++n] = d }
-      for (i = 2; i <= NF; i++) acc[d] = acc[d] " " $i
+      for (i = 2; i <= NF; i++) {
+        ip = $i
+        if (ip == "") continue
+        # 行内去重：兜底池会把源里已有的地址再列一遍，
+        # 不去重会出现「域名 A A」这种重复地址，白白多试一次。
+        key = d SUBSEP ip
+        if (key in dup) continue
+        dup[key] = 1
+        acc[d] = acc[d] " " ip
+      }
     }
     END {
       for (i = 1; i <= n; i++) {
@@ -344,6 +353,54 @@ collapse_pinned() {
     }
   ' "$_cp_src" > "$_cp_dst" 2>/dev/null
   [ -s "$_cp_dst" ]
+}
+
+# 人工兜底池（conf/fallback_ips.prop）里的地址提到每个域名的行首。
+#
+# 为什么需要：这些地址是人工在不同时刻实测过可用的，而本网络对 GitHub
+# 边缘 IP 的屏蔽是按分钟到小时轮换的。优选模式测出来的「最快地址」可能
+# 几分钟后就整段被墙，此时行首那个地址每次请求都要白等一个超时，
+# 人工池里的备用地址排在后面迟迟轮不到 —— 用户看到的就是「一直响应时间过长」。
+#
+# 输入输出都是「域名 IP [IP...]」一行一条，注释行原样保留。
+prioritize_manual_fallback() {
+  _pmf_src="$1"
+  [ -f "$_pmf_src" ] || return 1
+  if [ ! -f "$FALLBACK_IPS_FILE" ]; then
+    cat "$_pmf_src" 2>/dev/null
+    return 0
+  fi
+  awk '
+    NR == FNR {
+      if ($0 ~ /^[[:space:]]*(#|$)/) next
+      d = $1
+      for (i = 2; i <= NF; i++)
+        if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) man[d] = man[d] " " $i
+      next
+    }
+    /^[[:space:]]*(#|$)/ { print; next }
+    {
+      d = $1
+      out = ""
+      if (d in man) {
+        k = split(man[d], a, " ")
+        for (i = 1; i <= k; i++) {
+          if (a[i] == "") continue
+          out = out " " a[i]
+          used[a[i]] = 1
+        }
+      }
+      for (i = 2; i <= NF; i++) {
+        ip = $i
+        if (ip == "") continue
+        if (ip in used) continue
+        out = out " " ip
+      }
+      for (x in used) delete used[x]
+      sub(/^ /, "", out)
+      printf "%s %s\n", d, out
+    }
+  ' "$FALLBACK_IPS_FILE" "$_pmf_src" 2>/dev/null
 }
 
 # 默认模式：直接把候选表当作严格绑定表用（不测速、不选优）。
@@ -366,12 +423,18 @@ build_relay_pinned_ips() {
   [ -s "$_raw.fb" ] && cat "$_raw.fb" >> "$_raw" 2>/dev/null
   rm -f "$_raw.fb" 2>/dev/null
 
-  if ! collapse_pinned "$_raw" "$_tmp"; then
-    rm -f "$_raw" "$_tmp"
+  if ! collapse_pinned "$_raw" "$_tmp.raw"; then
+    rm -f "$_raw" "$_tmp.raw"
     log "严格绑定生成失败：结果为空"
     return 1
   fi
   rm -f "$_raw" 2>/dev/null
+
+  # 人工池地址提到行首：源给的地址可能整组被墙，先试人工验证过的。
+  if ! prioritize_manual_fallback "$_tmp.raw" > "$_tmp" 2>/dev/null || [ ! -s "$_tmp" ]; then
+    mv -f "$_tmp.raw" "$_tmp" 2>/dev/null || cp -f "$_tmp.raw" "$_tmp"
+  fi
+  rm -f "$_tmp.raw" 2>/dev/null
 
   mv -f "$_tmp" "$RELAY_PINNED_IPS" 2>/dev/null || { cp -f "$_tmp" "$RELAY_PINNED_IPS"; rm -f "$_tmp"; }
   chown 0:0 "$RELAY_PINNED_IPS" 2>/dev/null
@@ -463,11 +526,20 @@ run_hosts_optimize() {
   [ -z "$_conc" ] && _conc=6
 
   log "开始 hosts 优选（候选 $(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_CANDIDATES" 2>/dev/null | tr -d ' ') 条，$_rounds 轮取中位数）"
-  if ! "$RELAY_BIN" -optimize "$RELAY_CANDIDATES" -optimize-out "$_out" \
+  # 总超时：候选多、链路又整体不通时，每轮每个候选都要等满 timeout，
+  # 一轮下来就可能是几分钟（实测在本网络下跑过 5 分钟没结束）。
+  # 后台任务不能无限期占着，超时就放弃并把界面切回可用状态。
+  _opt_to="$(conf_get OPTIMIZE_TOTAL_TIMEOUT 180)"
+  case "$_opt_to" in ''|*[!0-9]*) _opt_to=180 ;; esac
+  _tb=""
+  if [ "$_opt_to" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+    _tb="timeout $_opt_to"
+  fi
+  if ! $_tb "$RELAY_BIN" -optimize "$RELAY_CANDIDATES" -optimize-out "$_out" \
        -optimize-rounds "$_rounds" -optimize-timeout "${_timeout}s" \
        -optimize-concurrency "$_conc" >> "$LOG_DIR/optimize.log" 2>&1; then
     rm -f "$_out" 2>/dev/null
-    log "优选失败：保留原有绑定表（详见 $LOG_DIR/optimize.log）"
+    log "优选失败或超时（${_opt_to}s）：保留原有绑定表（详见 $LOG_DIR/optimize.log）"
     return 1
   fi
 
@@ -486,6 +558,14 @@ run_hosts_optimize() {
     return 1
   fi
   rm -f "$_out" 2>/dev/null
+
+  # 人工池地址提到行首：测速出的「最快地址」在几分钟后可能整段被墙，
+  # 而人工池里的地址是不同时刻都验证过的。只调整顺序，不删改任何地址，
+  # 所以即使某天池子里的地址全失效，后面仍然跟着测速结果。
+  if prioritize_manual_fallback "$_out.collapsed" > "$_out.pri" 2>/dev/null && [ -s "$_out.pri" ]; then
+    mv -f "$_out.pri" "$_out.collapsed" 2>/dev/null
+  fi
+  rm -f "$_out.pri" 2>/dev/null
 
   mv -f "$_out.collapsed" "$RELAY_PINNED_IPS" 2>/dev/null ||
     { cp -f "$_out.collapsed" "$RELAY_PINNED_IPS"; rm -f "$_out.collapsed"; }
