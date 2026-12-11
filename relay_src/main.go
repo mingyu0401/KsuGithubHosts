@@ -33,6 +33,15 @@ const (
 	badIPDuration            = 3 * time.Minute
 	goodIPDuration           = 10 * time.Minute
 
+	// TLS record header：ContentType(1) + Version(2) + Length(2)
+	tlsRecordHeaderLen      = 5
+	tlsContentTypeHandshake = 0x16
+	tlsContentTypeAlert     = 0x15
+
+	// 上游至少要回传这么多字节才认为这条链路真的可用。
+	// 仅仅 TCP 握手成功 + 有首字节是不够的，详见 probeUpstream 注释。
+	minHealthyUpstreamBytes = 512
+
 	// 首个 DNS 源返回结果后，等待其余源补充候选 IP 的宽限窗口。
 	// 实测 600ms 过短：会漏掉更优 IP，导致中继选到无响应的地址
 	// （20.205.243.168 超时，而同域名下 140.82.114.6 正常）。
@@ -41,12 +50,19 @@ const (
 )
 
 type resolveFunc func(context.Context, string) ([]net.IP, error)
+type invalidateFunc func(string)
 
 type Relay struct {
 	resolve      resolveFunc
+	invalidate   invalidateFunc
 	verbose      bool
 	allowPrivate bool
 	allowed      *DomainAllowlist
+	seeds        *SeedIPs
+	denied       *DeniedIPs
+	// pinned 非 nil 时进入非优选模式：不做解析、不做探测，
+	// 域名只连绑定的那个 IP。
+	pinned *PinnedIPs
 }
 
 // DomainAllowlist restricts which hostnames the relay will forward.
@@ -134,17 +150,351 @@ func (d *DomainAllowlist) Allows(domain string) bool {
 	return false
 }
 
+// DeniedIPs blocks specific upstream addresses, either globally or for one
+// domain only.
+//
+// 背景（实测）：Fastly 边缘节点 185.199.108.133 用一张 CN=*.github.io 的
+// 通配证书应答任何 SNI，且 SAN 里包含 github.com —— 也就是说：
+//  1. probeUpstream 读到的第一个 TLS record 是 0x16 Handshake，放行；
+//  2. 即使加证书主机名校验，VerifyHostname("github.com") 也会通过。
+//
+// 真正的拒绝发生在 HTTP 应用层（"500 Domain Not Found" / Fastly error page）。
+// TLS 层无从分辨，所以只能靠静态黑名单排除。
+//
+// 必须支持「按域名」而不是一刀切：185.199.108.133 对 avatars / raw /
+// user-images 是正常工作的（实测成功传回数据），全局封禁会打掉图片资源。
+//
+// 文件格式（每行一条，# 开头为注释）：
+//
+//	185.199.108.133                  # 所有域名都拒绝
+//	github.com 185.199.108.133       # 只对 github.com 拒绝
+type DeniedIPs struct {
+	global map[string]bool
+	// byDomain 的值同样用字符串形式的 IP 作键，便于 O(1) 判断。
+	byDomain map[string]map[string]bool
+}
+
+func NewDeniedIPs() *DeniedIPs {
+	return &DeniedIPs{
+		global:   map[string]bool{},
+		byDomain: map[string]map[string]bool{},
+	}
+}
+
+// Add records one deny rule. A rule with an empty domain applies to every
+// hostname; otherwise it only applies to that exact domain.
+func (d *DeniedIPs) Add(domain, ip string) {
+	if d == nil {
+		return
+	}
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
+		return
+	}
+	if v4 := parsed.To4(); v4 != nil {
+		parsed = v4
+	}
+	key := parsed.String()
+	if domain == "" || domain == "*" {
+		d.global[key] = true
+		return
+	}
+	if d.byDomain[domain] == nil {
+		d.byDomain[domain] = map[string]bool{}
+	}
+	d.byDomain[domain][key] = true
+}
+
+// Denies reports whether this address must never be used for the domain.
+func (d *DeniedIPs) Denies(domain, ip string) bool {
+	if d == nil {
+		return false
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return false
+	}
+	if v4 := parsed.To4(); v4 != nil {
+		parsed = v4
+	}
+	key := parsed.String()
+	if d.global[key] {
+		return true
+	}
+	if perDomain, ok := d.byDomain[strings.ToLower(strings.TrimSuffix(domain, "."))]; ok {
+		return perDomain[key]
+	}
+	return false
+}
+
+// Len reports how many rules were loaded (global + per-domain).
+func (d *DeniedIPs) Len() int {
+	if d == nil {
+		return 0
+	}
+	total := len(d.global)
+	for _, perDomain := range d.byDomain {
+		total += len(perDomain)
+	}
+	return total
+}
+
+// loadDenyFile reads deny rules. A missing file is not fatal: the deny list is
+// an optional safety net, and refusing to start would take GitHub access down.
+func loadDenyFile(path string) (*DeniedIPs, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	denied := NewDeniedIPs()
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if index := strings.IndexByte(line, '#'); index >= 0 {
+			line = strings.TrimSpace(line[:index])
+		}
+		fields := strings.Fields(line)
+		switch len(fields) {
+		case 1:
+			denied.Add("", fields[0])
+		case 2:
+			denied.Add(fields[0], fields[1])
+		}
+	}
+	return denied, nil
+}
+
+// PinnedIPs holds strictly bound "domain -> IP" mappings for non-optimal mode.
+//
+// 非优选模式下中继不做 DoH/UDP 解析、不做并发探测选优，
+// 直接按各上游 hosts 源里「域名 -> IP」的绑定关系转发。
+// 与 SeedIPs 的区别：
+//   - SeedIPs 是兜底候选，会被并入解析结果一起竞速；
+//   - PinnedIPs 是唯一来源，域名只会连它绑定的那一个 IP。
+type PinnedIPs struct {
+	byDomain map[string][]net.IP
+}
+
+func NewPinnedIPs() *PinnedIPs {
+	return &PinnedIPs{byDomain: map[string][]net.IP{}}
+}
+
+// Add records one "domain IP" pair, ignoring malformed entries and duplicates.
+func (p *PinnedIPs) Add(domain, ip string) {
+	if p == nil {
+		return
+	}
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	ip = strings.TrimSpace(ip)
+	if domain == "" || ip == "" {
+		return
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return
+	}
+	// 只收 IPv4：本中继的候选校验（validUpstreamIP）也只放行 IPv4，
+	// 收下 IPv6 会让 Len() 虚高，掩盖「这个域名其实没有可用绑定」。
+	v4 := parsed.To4()
+	if v4 == nil {
+		return
+	}
+	parsed = v4
+	for _, existing := range p.byDomain[domain] {
+		if existing.Equal(parsed) {
+			return
+		}
+	}
+	p.byDomain[domain] = append(p.byDomain[domain], parsed)
+}
+
+// Lookup returns the bound addresses for a domain (nil when unbound).
+//
+// 只做精确匹配：非优选模式的前提就是「IP 与域名严格绑定」，
+// 任何形式的模糊匹配都会破坏这个前提。
+func (p *PinnedIPs) Lookup(domain string) []net.IP {
+	if p == nil {
+		return nil
+	}
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	ips := p.byDomain[domain]
+	if len(ips) == 0 {
+		return nil
+	}
+	return append([]net.IP(nil), ips...)
+}
+
+// Len reports how many domains carry a pinned address.
+func (p *PinnedIPs) Len() int {
+	if p == nil {
+		return 0
+	}
+	return len(p.byDomain)
+}
+
+// loadPinnedFile reads "domain IP" lines, ignoring blanks and # comments.
+func loadPinnedFile(path string) (*PinnedIPs, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	pinned := NewPinnedIPs()
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if index := strings.IndexByte(line, '#'); index >= 0 {
+			line = strings.TrimSpace(line[:index])
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pinned.Add(fields[0], fields[1])
+	}
+	return pinned, nil
+}
+
+// SeedIPs holds statically configured fallback addresses per domain.
+//
+// 中继模式下 hosts 里的真实 IP 全部被剔除（域名指向 127.0.0.1），真实 IP 靠
+// DoH/UDP 解析。实测 DoH 与 UDP 会同时全部超时，此时解析直接失败、请求挂死。
+// 这份静态池（来自 GitHub520 等经可用性验证的源）就是兜底：
+// 解析失败时启用，解析成功时也并入候选，让选优有更多可选节点。
+type SeedIPs struct {
+	byDomain map[string][]net.IP
+}
+
+func NewSeedIPs() *SeedIPs {
+	return &SeedIPs{byDomain: map[string][]net.IP{}}
+}
+
+// Add records one "domain IP" pair, ignoring malformed entries and duplicates.
+func (s *SeedIPs) Add(domain, ip string) {
+	if s == nil {
+		return
+	}
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	ip = strings.TrimSpace(ip)
+	if domain == "" || ip == "" {
+		return
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return
+	}
+	// 只收 IPv4，与 PinnedIPs 一致：validUpstreamIP 不会放行 IPv6。
+	v4 := parsed.To4()
+	if v4 == nil {
+		return
+	}
+	parsed = v4
+	for _, existing := range s.byDomain[domain] {
+		if existing.Equal(parsed) {
+			return
+		}
+	}
+	s.byDomain[domain] = append(s.byDomain[domain], parsed)
+}
+
+// Lookup returns the static candidates for a domain (nil when none).
+func (s *SeedIPs) Lookup(domain string) []net.IP {
+	if s == nil {
+		return nil
+	}
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	ips := s.byDomain[domain]
+	if len(ips) == 0 {
+		return nil
+	}
+	return append([]net.IP(nil), ips...)
+}
+
+// Len reports how many domains carry static candidates.
+func (s *SeedIPs) Len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.byDomain)
+}
+
+// loadSeedFile reads "domain IP" lines, ignoring blanks and # comments.
+// A missing or unreadable file is not fatal: seeds are an optional fallback,
+// so the relay must still start without them.
+func loadSeedFile(path string) (*SeedIPs, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	seeds := NewSeedIPs()
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if index := strings.IndexByte(line, '#'); index >= 0 {
+			line = strings.TrimSpace(line[:index])
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		seeds.Add(fields[0], fields[1])
+	}
+	return seeds, nil
+}
+
 func main() {
 	httpAddr := flag.String("http", "127.0.0.1:80", "HTTP listen address")
 	httpsAddr := flag.String("https", "127.0.0.1:443", "HTTPS listen address")
 	verbose := flag.Bool("verbose", false, "log individual connections")
 	allowFile := flag.String("allowlist", "", "file with allowed domains, one per line; "+
 		"supports exact names and *.suffix wildcards; empty or missing file allows all")
+	seedFile := flag.String("seed", "", "file with static fallback addresses, one \"domain IP\" per line; "+
+		"used when DoH/UDP resolution fails")
+	denyFile := flag.String("deny", "", "file with addresses that must never be used as upstream, "+
+		"one \"IP\" (all domains) or \"domain IP\" (one domain) per line")
+	pinnedFile := flag.String("pinned", "", "non-optimal mode: file with strictly bound \"domain IP\" lines; "+
+		"the relay then skips DoH/UDP resolution and probing and only uses these addresses")
+
+	// hosts 优选模式（实验性）：一次性离线测速，产出新的绑定表后退出。
+	// 不监听端口、不转发流量，与中继运行模式互斥。
+	optimizeIn := flag.String("optimize", "", "run the speed-test optimiser on this candidate file and exit; "+
+		"expects \"domain IP\" lines, possibly several addresses per domain")
+	optimizeOut := flag.String("optimize-out", "", "where the optimiser writes the ranked \"domain IP\" result")
+	optimizeRounds := flag.Int("optimize-rounds", 3, "TCP handshake samples per candidate; the median is used")
+	optimizeTimeout := flag.Duration("optimize-timeout", 5*time.Second, "per-attempt timeout while optimising")
+	optimizeConcurrency := flag.Int("optimize-concurrency", 6, "how many candidates to measure at once")
+	optimizePort := flag.Int("optimize-port", 443, "port used to measure and verify candidates")
+	allowPrivate := flag.Bool("allow-private", false, "allow private/loopback addresses as upstream")
 	flag.Parse()
 
 	log.SetFlags(log.Ldate | log.Ltime | log.LUTC)
+
+	if *optimizeIn != "" {
+		if *optimizeOut == "" {
+			log.Fatal("-optimize requires -optimize-out")
+		}
+		if err := runOptimize(optimizeConfig{
+			inPath:       *optimizeIn,
+			outPath:      *optimizeOut,
+			port:         *optimizePort,
+			rounds:       *optimizeRounds,
+			timeout:      *optimizeTimeout,
+			concurrency:  *optimizeConcurrency,
+			allowPrivate: *allowPrivate,
+		}); err != nil {
+			log.Fatalf("optimize: %v", err)
+		}
+		return
+	}
+
 	resolver := NewResolver()
-	relay := &Relay{resolve: resolver.Resolve, verbose: *verbose}
+	relay := &Relay{resolve: resolver.Resolve, invalidate: resolver.Invalidate, verbose: *verbose, allowPrivate: *allowPrivate}
 
 	if *allowFile != "" {
 		list, err := loadAllowlistFile(*allowFile)
@@ -161,6 +511,43 @@ func main() {
 		}
 	} else {
 		log.Printf("no allowlist given; every domain will be relayed")
+	}
+
+	if *seedFile != "" {
+		seeds, err := loadSeedFile(*seedFile)
+		if err != nil {
+			// Seeds are an optional fallback — a missing file must not stop the
+			// relay, otherwise a failed update would take GitHub access down.
+			log.Printf("seed file %s unavailable (%v); continuing without static fallbacks", *seedFile, err)
+		} else {
+			relay.seeds = seeds
+			log.Printf("static seed IPs loaded: %d domain(s)", seeds.Len())
+		}
+	}
+
+	if *denyFile != "" {
+		denied, err := loadDenyFile(*denyFile)
+		if err != nil {
+			// 拒绝列表缺失同样不能阻止启动：它是安全网，不是必要条件。
+			log.Printf("deny file %s unavailable (%v); continuing without it", *denyFile, err)
+		} else {
+			relay.denied = denied
+			log.Printf("deny list active: %d rule(s)", denied.Len())
+		}
+	}
+
+	// 非优选模式：指定了 pinned 文件就完全跳过解析与探测。
+	// 文件读不到时必须明确失败 —— 静默退回优选模式会违背用户的显式选择。
+	if *pinnedFile != "" {
+		pinned, err := loadPinnedFile(*pinnedFile)
+		if err != nil {
+			log.Fatalf("read pinned file %s: %v", *pinnedFile, err)
+		}
+		if pinned.Len() == 0 {
+			log.Fatalf("pinned file %s has no usable entries", *pinnedFile)
+		}
+		relay.pinned = pinned
+		log.Printf("non-optimal mode: %d domain(s) strictly bound to fixed addresses", pinned.Len())
 	}
 
 	type listenerConfig struct {
@@ -258,12 +645,55 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+
+	// ---- 非优选模式：域名 -> IP 严格绑定，不解析、不探测 ----
+	if r.pinned != nil {
+		pinned := r.pinned.Lookup(domain)
+		if len(pinned) == 0 {
+			r.logf("non-optimal mode: %s has no bound address", domain)
+			return
+		}
+		// 不并发、不选优：按绑定顺序取第一个可用地址，直连即可。
+		upstream, err := dialPinned(ctx, pinned, port, initial, r.allowPrivate, r.denied, domain)
+		if err != nil {
+			r.logf("non-optimal connect %s: %v", domain, err)
+			return
+		}
+		defer upstream.Close()
+		_ = client.SetDeadline(time.Time{})
+		_ = upstream.SetDeadline(time.Time{})
+		r.logf("relay %s via %s (non-optimal)", domain, upstream.RemoteAddr())
+		relayStreams(reader, client, upstream)
+		return
+	}
+
 	ips, err := r.resolve(ctx, domain)
+	if err != nil {
+		// DoH 与 UDP 全部失败时不能让请求直接挂死：静态池是为此准备的兜底。
+		if seeds := r.seeds.Lookup(domain); len(seeds) > 0 {
+			r.logf("resolve %s failed (%v); falling back to %d static seed(s)", domain, err, len(seeds))
+			ips = seeds
+			err = nil
+		}
+	}
 	if err != nil {
 		r.logf("resolve %s: %v", domain, err)
 		return
 	}
-	upstream, err := dialUpstream(ctx, ips, port, initial, r.allowPrivate)
+	ips = r.withSeeds(ips, domain)
+
+	upstream, err := dialUpstream(ctx, domain, ips, port, initial, r.allowPrivate, r.denied)
+	if err != nil && r.invalidate != nil {
+		// 关键：候选全部连不上时，缓存里的 IP 很可能已经失效。
+		// 解析结果会被缓存 15s~5min（取决于上游 TTL），期间中继会一直
+		// 复用这些死 IP —— 实测表现为「软重启后一两分钟能访问，
+		// 几分钟后全部超时」。必须主动作废缓存并重新解析再试一次。
+		r.logf("all %d candidate(s) failed for %s; invalidating DNS cache and retrying", len(ips), domain)
+		r.invalidate(domain)
+		if fresh, rerr := r.resolve(ctx, domain); rerr == nil {
+			upstream, err = dialUpstream(ctx, domain, r.withSeeds(fresh, domain), port, initial, r.allowPrivate, r.denied)
+		}
+	}
 	if err != nil {
 		r.logf("connect %s: %v", domain, err)
 		return
@@ -273,7 +703,52 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 	_ = client.SetDeadline(time.Time{})
 	_ = upstream.SetDeadline(time.Time{})
 	r.logf("relay %s via %s", domain, upstream.RemoteAddr())
-	relayStreams(reader, client, upstream)
+	delivered := relayStreams(reader, client, upstream)
+
+	// 只有上游真的把数据传回来了，才承认这个节点对【这个域名】是「好节点」。
+	//
+	// 绝不能因为字节数少就拉黑：浏览器会随时取消请求（预加载、并发竞速、
+	// 页面跳转），实测一批并发请求里大量连接只传回探测阶段读掉的 5 字节
+	// TLS header 就被客户端掐断。把它们当成坏节点会误杀可用 IP，
+	// 候选池耗尽后回退到全量 IP，反而选中不服务该域名的节点。
+	if _upIP := upstreamIP(upstream); _upIP != nil && delivered >= minHealthyUpstreamBytes {
+		markGood(domain, _upIP)
+		r.logf("done %s via %s (%d bytes)", domain, _upIP, delivered)
+	}
+}
+
+// withSeeds appends the static candidates after the resolved ones, deduped.
+// 静态 IP 排在后面，避免污染正常解析结果；它们的价值在于 DoH 只返回一个
+// 当前不可达的节点时，多几个候选让选优有回旋余地。
+func (r *Relay) withSeeds(ips []net.IP, domain string) []net.IP {
+	seeds := r.seeds.Lookup(domain)
+	if len(seeds) == 0 {
+		return ips
+	}
+	seen := make(map[string]bool, len(ips)+len(seeds))
+	merged := make([]net.IP, 0, len(ips)+len(seeds))
+	for _, ip := range ips {
+		if key := ip.String(); !seen[key] {
+			seen[key] = true
+			merged = append(merged, ip)
+		}
+	}
+	for _, ip := range seeds {
+		if key := ip.String(); !seen[key] {
+			seen[key] = true
+			merged = append(merged, ip)
+		}
+	}
+	return merged
+}
+
+// upstreamIP extracts the IP from a connection's remote address.
+func upstreamIP(conn net.Conn) net.IP {
+	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+	if err != nil {
+		return nil
+	}
+	return net.ParseIP(host)
 }
 
 func (r *Relay) logf(format string, args ...any) {
@@ -282,18 +757,24 @@ func (r *Relay) logf(format string, args ...any) {
 	}
 }
 
-func relayStreams(clientReader *bufio.Reader, client, upstream net.Conn) {
+// relayStreams pipes both directions and reports how many bytes the upstream
+// actually delivered to the client. That number is what separates a node that
+// merely completes a handshake from one that genuinely serves the domain.
+func relayStreams(clientReader *bufio.Reader, client, upstream net.Conn) int64 {
 	done := make(chan struct{}, 1)
+	var toUpstream int64
 	go func() {
-		_, _ = io.Copy(upstream, clientReader)
+		toUpstream, _ = io.Copy(upstream, clientReader)
 		closeWrite(upstream)
 		closeRead(client)
 		done <- struct{}{}
 	}()
-	_, _ = io.Copy(client, upstream)
+	toClient, _ := io.Copy(client, upstream)
 	closeWrite(client)
 	closeRead(upstream)
 	<-done
+	_ = toUpstream
+	return toClient
 }
 
 type closeWriter interface {
@@ -514,22 +995,79 @@ func normalizeDomain(value string) (string, error) {
 }
 
 func dialIPs(ctx context.Context, ips []net.IP, port int, allowPrivate bool) (net.Conn, error) {
-	return dialUpstream(ctx, ips, port, nil, allowPrivate)
+	return dialUpstream(ctx, "", ips, port, nil, allowPrivate, nil)
+}
+
+// dialPinned dials the strictly bound addresses in order, without racing or
+// probing. It exists for non-optimal mode, where the user explicitly wants
+// "域名 -> IP" bound exactly as the upstream hosts sources declare.
+//
+// 与 dialUpstream 的区别：
+//   - 不并发竞速：按绑定顺序逐个尝试；
+//   - 不做 TLS 探测：TCP 连上就转发，不读第一个 record 判断。
+//
+// 仍然保留拨号超时与 deny 列表：前者防止连不上时无限挂起，
+// 后者是安全网（实测 Fastly 边缘会返回错误页），与是否选优无关。
+func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, allowPrivate bool, denied *DeniedIPs, domain string) (net.Conn, error) {
+	var lastErr error
+	for _, ip := range ips {
+		if !validUpstreamIP(ip, allowPrivate) {
+			continue
+		}
+		if denied.Denies(domain, ip.String()) {
+			continue
+		}
+		address := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+		conn, err := dialer.DialContext(ctx, "tcp", address)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", ip, err)
+			continue
+		}
+		if len(initial) > 0 {
+			_ = conn.SetDeadline(time.Now().Add(upstreamFirstByteTimeout))
+			if _, err = conn.Write(initial); err != nil {
+				conn.Close()
+				lastErr = fmt.Errorf("%s: %w", ip, err)
+				continue
+			}
+			_ = conn.SetDeadline(time.Time{})
+		}
+		return conn, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no bound address usable")
+	}
+	return nil, lastErr
 }
 
 // dialUpstream races several candidate addresses and only accepts a connection
-// that answers with at least one byte. Some GitHub edge addresses complete the
-// TCP handshake and then never reply, which a plain dial would treat as success.
-func dialUpstream(ctx context.Context, ips []net.IP, port int, initial []byte, allowPrivate bool) (net.Conn, error) {
+// that answers with a valid TLS handshake record. Some GitHub edge addresses
+// complete the TCP handshake and then never reply, and others reply with a TLS
+// alert because they do not serve the requested hostname — a plain dial would
+// treat both as success.
+//
+// domain 用于按域名隔离好/坏节点记录，详见 ipKey 的注释。
+func dialUpstream(ctx context.Context, domain string, ips []net.IP, port int, initial []byte, allowPrivate bool, denied *DeniedIPs) (net.Conn, error) {
 	candidates := []net.IP{}
 	for _, ip := range ips {
-		if validUpstreamIP(ip, allowPrivate) && !isBlacklisted(ip) {
-			candidates = append(candidates, ip)
+		if !validUpstreamIP(ip, allowPrivate) {
+			continue
 		}
+		// 静态拒绝列表优先于一切：即使这个 IP 探测能通过也不能用。
+		// 见 DeniedIPs 的注释 —— Fastly 边缘在 TLS 层无法分辨，只能静态排除。
+		if denied.Denies(domain, ip.String()) {
+			continue
+		}
+		if isBlacklisted(domain, ip) {
+			continue
+		}
+		candidates = append(candidates, ip)
 	}
 	if len(candidates) == 0 {
+		// 候选全被拉黑时回退到「全部有效 IP」，但仍然不能放行静态拒绝列表里的地址。
 		for _, ip := range ips {
-			if validUpstreamIP(ip, allowPrivate) {
+			if validUpstreamIP(ip, allowPrivate) && !denied.Denies(domain, ip.String()) {
 				candidates = append(candidates, ip)
 			}
 		}
@@ -538,7 +1076,7 @@ func dialUpstream(ctx context.Context, ips []net.IP, port int, initial []byte, a
 		return nil, errors.New("no usable public IPv4 address")
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
-		return isKnownGood(candidates[i]) && !isKnownGood(candidates[j])
+		return isKnownGood(domain, candidates[i]) && !isKnownGood(domain, candidates[j])
 	})
 	if len(candidates) > maxUpstreamCandidates {
 		candidates = candidates[:maxUpstreamCandidates]
@@ -562,10 +1100,16 @@ func dialUpstream(ctx context.Context, ips []net.IP, port int, initial []byte, a
 			if result.err == nil {
 				cancel()
 				go drainAttempts(results, len(candidates)-1)
-				markGood(result.ip)
+				// 注意：这里绝不能 markGood。
+				// 探测只证明「这个节点会回 TLS Handshake」，不证明它能把
+				// 完整响应传回来。之前在这里打标记，导致一个能握手但不返回
+				// 数据的节点被永久优先复用，所有浏览器都跟着卡死。
+				// 真正的「好 IP」标记由 handle 在确认双向数据流通后完成。
 				return result.conn, nil
 			}
-			blacklist(result.ip)
+			// 只有「探测阶段就失败」才拉黑：连不上、超时、回 TLS alert。
+			// 转发阶段的数据量不足以判定节点好坏（浏览器随时会取消请求）。
+			blacklist(domain, result.ip)
 			lastErr = fmt.Errorf("%s: %w", result.ip, result.err)
 		case <-raceCtx.Done():
 			if lastErr == nil {
@@ -586,6 +1130,19 @@ type upstreamAttempt struct {
 	err  error
 }
 
+// errTLSAlert 表示该节点明确拒绝服务请求的域名（回了 TLS alert）。
+// 这类节点必须拉黑：它 TCP 正常、有首字节响应，但会把请求打到错误的边缘，
+// 让浏览器看到 "Whoa there! You have sent an invalid request."。
+var errTLSAlert = errors.New("upstream returned TLS alert (node does not serve this hostname)")
+
+// probeUpstream dials one candidate and verifies it actually serves the
+// requested hostname by inspecting the first TLS record it sends back.
+//
+// 只读 1 个字节就判定成功是不够的：GitHub 的任何边缘节点收到 ClientHello
+// 都会立刻回一个字节 —— 包括「我不服务这个域名」的 TLS alert（ContentType
+// 0x15）。实测这会让 api.github.com 的节点被当成 github.com 的可用节点，
+// 浏览器拿到 "Whoa there! You have sent an invalid request."。
+// 因此必须读满 TLS record header 并确认 ContentType 是 Handshake(0x16)。
 func probeUpstream(ctx context.Context, ip net.IP, port int, initial []byte) (net.Conn, error) {
 	address := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
@@ -601,11 +1158,25 @@ func probeUpstream(ctx context.Context, ip net.IP, port int, initial []byte) (ne
 		conn.Close()
 		return nil, err
 	}
-	head := make([]byte, 1)
+
+	// 读满 TLS record header（5 字节）而不是只看首字节
+	head := make([]byte, tlsRecordHeaderLen)
 	if _, err = io.ReadFull(conn, head); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("no response within %s", upstreamFirstByteTimeout)
 	}
+
+	switch head[0] {
+	case tlsContentTypeHandshake:
+		// 正常：ServerHello 即将到来，节点确实在服务这个域名
+	case tlsContentTypeAlert:
+		conn.Close()
+		return nil, errTLSAlert
+	default:
+		conn.Close()
+		return nil, fmt.Errorf("unexpected TLS content type 0x%02x", head[0])
+	}
+
 	_ = conn.SetDeadline(time.Time{})
 	return &prefixedConn{Conn: conn, pending: head}, nil
 }
@@ -620,6 +1191,12 @@ func drainAttempts(results <-chan upstreamAttempt, remaining int) {
 }
 
 // prefixedConn replays bytes that were already consumed while probing.
+//
+// 刻意不实现 WriteTo：实测验证过，嵌入 net.Conn 接口只会提升接口方法
+// （不含 WriteTo），io.Copy 本来就走 Read 路径，pending 不会丢。
+// 而显式实现 WriteTo 反而会把转发切到 TCPConn 的 splice 路径，
+// 实测导致客户端收到非法 TLS 数据（curl 报 "invalid library"）。
+// 所以保持只有 Read 的最小实现。
 type prefixedConn struct {
 	net.Conn
 	pending []byte
@@ -648,30 +1225,40 @@ func (c *prefixedConn) CloseRead() error {
 	return nil
 }
 
+// 好/坏节点记录必须【按域名隔离】。
+// 实测踩坑：全局按 IP 记录时，avatars.githubusercontent.com 的好节点
+// (185.199.111.133) 会被 github.com 的候选池优先采用 —— 而它根本不服务
+// github.com，浏览器直接拿到 Fastly 的 "unknown domain" 错误页。
 var (
 	blacklistMu sync.Mutex
 	badIPs      = map[string]time.Time{}
 	goodIPs     = map[string]time.Time{}
 )
 
-func blacklist(ip net.IP) {
-	blacklistMu.Lock()
-	defer blacklistMu.Unlock()
-	badIPs[ip.String()] = time.Now().Add(badIPDuration)
-	delete(goodIPs, ip.String())
+func ipKey(domain string, ip net.IP) string {
+	return domain + "|" + ip.String()
 }
 
-func markGood(ip net.IP) {
+func blacklist(domain string, ip net.IP) {
 	blacklistMu.Lock()
 	defer blacklistMu.Unlock()
-	goodIPs[ip.String()] = time.Now().Add(goodIPDuration)
-	delete(badIPs, ip.String())
+	key := ipKey(domain, ip)
+	badIPs[key] = time.Now().Add(badIPDuration)
+	delete(goodIPs, key)
 }
 
-func isBlacklisted(ip net.IP) bool {
+func markGood(domain string, ip net.IP) {
 	blacklistMu.Lock()
 	defer blacklistMu.Unlock()
-	key := ip.String()
+	key := ipKey(domain, ip)
+	goodIPs[key] = time.Now().Add(goodIPDuration)
+	delete(badIPs, key)
+}
+
+func isBlacklisted(domain string, ip net.IP) bool {
+	blacklistMu.Lock()
+	defer blacklistMu.Unlock()
+	key := ipKey(domain, ip)
 	if expires, ok := badIPs[key]; ok {
 		if time.Now().Before(expires) {
 			return true
@@ -681,10 +1268,10 @@ func isBlacklisted(ip net.IP) bool {
 	return false
 }
 
-func isKnownGood(ip net.IP) bool {
+func isKnownGood(domain string, ip net.IP) bool {
 	blacklistMu.Lock()
 	defer blacklistMu.Unlock()
-	key := ip.String()
+	key := ipKey(domain, ip)
 	if expires, ok := goodIPs[key]; ok {
 		if time.Now().Before(expires) {
 			return true
@@ -852,6 +1439,17 @@ func (r *Resolver) cacheSuccess(domain string, ips []net.IP, ttlSeconds uint32) 
 func (r *Resolver) cacheFailure(domain string) {
 	r.mu.Lock()
 	r.cache[domain] = cacheEntry{expires: time.Now().Add(5 * time.Second)}
+	r.mu.Unlock()
+}
+
+// Invalidate drops a cached resolution so the next lookup hits the network.
+//
+// 缓存里的 IP 可能已经失效（节点下线、链路波动），但 TTL 还没到。
+// 没有这个方法时中继会一直复用死 IP 直到 TTL 到期 —— 实测表现为
+// 「刚启动能访问，几分钟后全部超时」。
+func (r *Resolver) Invalidate(domain string) {
+	r.mu.Lock()
+	delete(r.cache, domain)
 	r.mu.Unlock()
 }
 

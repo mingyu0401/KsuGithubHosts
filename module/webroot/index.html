@@ -1,0 +1,682 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>GitHub Hosts 加速</title>
+<link rel="stylesheet" type="text/css" href="/internal/insets.css">
+<style>
+:root {
+  --bg: #ffffff;
+  --surface: #f5f5f4;
+  --surface-2: #eeede9;
+  --border: rgba(0, 0, 0, 0.10);
+  --text: #1c1b19;
+  --text-2: #5f5e5a;
+  --text-3: #8f8e88;
+  --ok: #0f6e56;
+  --ok-bg: #e1f5ee;
+  --warn: #854f0b;
+  --warn-bg: #faeeda;
+  --err: #a32d2d;
+  --err-bg: #fcebeb;
+  --accent: #185fa5;
+  --accent-bg: #e6f1fb;
+  --radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #000000;
+    --surface: #1c1b19;
+    --surface-2: #2c2c2a;
+    --border: rgba(255, 255, 255, 0.12);
+    --text: #f1efe8;
+    --text-2: #b4b2a9;
+    --text-3: #888780;
+    --ok: #5dcaa5;
+    --ok-bg: #04342c;
+    --warn: #ef9f27;
+    --warn-bg: #412402;
+    --err: #f09595;
+    --err-bg: #501313;
+    --accent: #85b7eb;
+    --accent-bg: #042c53;
+  }
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.root { padding-top: var(--window-inset-top, 0); padding-bottom: calc(var(--window-inset-bottom, 0) + 24px); }
+.wrap { max-width: 720px; margin: 0 auto; padding: 16px; }
+
+header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+h1 { font-size: 17px; font-weight: 500; margin: 0; }
+.ver { font-size: 12px; color: var(--text-3); }
+.sub { font-size: 12px; color: var(--text-3); margin-bottom: 16px; }
+
+.tabs { display: flex; gap: 4px; background: var(--surface); padding: 4px; border-radius: var(--radius); margin-bottom: 16px; }
+.tab {
+  flex: 1; text-align: center; padding: 8px 4px; border: 0; background: transparent;
+  color: var(--text-2); font-size: 13px; font-family: inherit; border-radius: 7px; cursor: pointer;
+}
+.tab.on { background: var(--bg); color: var(--text); font-weight: 500; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+
+.panel { display: none; }
+.panel.on { display: block; }
+
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; margin-bottom: 12px; }
+.card-h { font-size: 13px; font-weight: 500; margin: 0 0 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 500; white-space: nowrap; }
+.badge.ok { background: var(--ok-bg); color: var(--ok); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.badge.err { background: var(--err-bg); color: var(--err); }
+.badge.info { background: var(--accent-bg); color: var(--accent); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+
+.rows { display: grid; grid-template-columns: auto 1fr; gap: 7px 14px; font-size: 13px; }
+.k { color: var(--text-2); white-space: nowrap; }
+.v { color: var(--text); text-align: right; word-break: break-all; font-variant-numeric: tabular-nums; }
+.v.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.v.dim { color: var(--text-3); }
+
+.checks { display: flex; flex-direction: column; gap: 8px; }
+.check { display: flex; align-items: flex-start; gap: 9px; font-size: 13px; }
+.check .ic { flex: none; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 500; margin-top: 1px; }
+.check.ok .ic { background: var(--ok-bg); color: var(--ok); }
+.check.warn .ic { background: var(--warn-bg); color: var(--warn); }
+.check.err .ic { background: var(--err-bg); color: var(--err); }
+.check .tx { flex: 1; min-width: 0; }
+.check .tx b { font-weight: 500; }
+.check .tx span { display: block; color: var(--text-3); font-size: 12px; word-break: break-all; }
+
+.bar { height: 6px; background: var(--surface-2); border-radius: 3px; overflow: hidden; margin-top: 8px; }
+.bar i { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
+.bar.warn i { background: var(--warn); }
+
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+button.btn {
+  flex: 1; min-width: 110px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg); color: var(--text); font-size: 13px; font-family: inherit; cursor: pointer;
+}
+button.btn:active { background: var(--surface-2); }
+button.btn:disabled { opacity: .5; cursor: default; }
+button.btn.pri { background: var(--accent-bg); color: var(--accent); border-color: transparent; font-weight: 500; }
+
+.logbox {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+  line-height: 1.65; max-height: 58vh; overflow: auto; white-space: pre-wrap; word-break: break-all; color: var(--text-2);
+}
+.logline { display: block; }
+.logline.relay { color: var(--ok); }
+.logline.block { color: var(--warn); }
+.logline.fail { color: var(--err); }
+
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.toolbar select, .toolbar input {
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  border-radius: 7px; padding: 6px 9px; font-size: 12px; font-family: inherit;
+}
+.toolbar label { font-size: 12px; color: var(--text-2); display: flex; align-items: center; gap: 6px; cursor: pointer; }
+
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.stat { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; }
+.stat .n { font-size: 20px; font-weight: 500; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.stat .l { font-size: 11.5px; color: var(--text-3); margin-top: 2px; }
+
+.empty { text-align: center; color: var(--text-3); font-size: 13px; padding: 28px 0; }
+.err-box { background: var(--err-bg); color: var(--err); border-radius: var(--radius); padding: 12px; font-size: 13px; margin-bottom: 12px; }
+.note { font-size: 12px; color: var(--text-3); margin-top: 10px; line-height: 1.55; }
+.note.warn { color: var(--warn); }
+
+/* 源开关 */
+.src { display: flex; align-items: center; gap: 12px; padding: 10px 0; }
+.src + .src { border-top: 1px solid var(--border); }
+.src .info { flex: 1; min-width: 0; }
+.src .name { font-size: 13px; font-weight: 500; color: var(--text); }
+.src .desc { font-size: 11.5px; color: var(--text-3); margin-top: 2px; line-height: 1.5; }
+.switch { position: relative; width: 44px; height: 24px; flex: none; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch .track {
+  position: absolute; inset: 0; background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 999px; cursor: pointer; transition: background .15s;
+}
+.switch .track::before {
+  content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px;
+  background: var(--text-3); border-radius: 50%; transition: transform .15s, background .15s;
+}
+.switch input:checked + .track { background: var(--ok-bg); border-color: transparent; }
+.switch input:checked + .track::before { transform: translateX(20px); background: var(--ok); }
+.switch input:disabled + .track { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<div class="root"><div class="wrap">
+
+<header>
+  <h1>GitHub Hosts 加速</h1>
+  <span class="ver" id="ver">—</span>
+</header>
+<div class="sub">hosts 指向本地中继 · DoH 动态选优 IP</div>
+
+<div class="tabs">
+  <button class="tab on" data-p="status">状态</button>
+  <button class="tab" data-p="access">访问日志</button>
+  <button class="tab" data-p="module">模块日志</button>
+</div>
+
+<div id="errbox"></div>
+
+<!-- ============ 状态 ============ -->
+<div class="panel on" id="p-status">
+
+  <div class="card">
+    <div class="card-h">
+      <span>hosts 挂载</span>
+      <span class="badge info" id="m-badge"><span class="dot"></span><span id="m-text">检测中</span></span>
+    </div>
+    <div class="rows">
+      <span class="k">生效规则</span><span class="v" id="e-rules">—</span>
+      <span class="k">中继记录</span><span class="v" id="e-relay">—</span>
+      <span class="k">文件大小</span><span class="v" id="e-bytes">—</span>
+      <span class="k">挂载来源</span><span class="v mono dim" id="m-src">—</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-h"><span>健康检查</span></div>
+    <div class="checks" id="checks"></div>
+  </div>
+
+  <div class="card" id="co-card" style="display:none">
+    <div class="card-h">
+      <span>与其他模块共存</span>
+      <span class="badge info" id="co-badge"><span class="dot"></span><span id="co-text">—</span></span>
+    </div>
+    <div class="rows">
+      <span class="k">模块</span><span class="v mono" id="co-mod">—</span>
+      <span class="k">对方规则</span><span class="v" id="co-rules">—</span>
+      <span class="k">规则来源</span><span class="v mono dim" id="co-src">—</span>
+    </div>
+    <div class="note" id="co-note"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-h">
+      <span>本地中继</span>
+      <span class="badge info" id="r-badge"><span class="dot"></span><span id="r-text">—</span></span>
+    </div>
+    <div class="rows">
+      <span class="k">进程</span><span class="v mono" id="r-pid">—</span>
+      <span class="k">监听 443</span><span class="v" id="r-listen">—</span>
+      <span class="k">白名单域名</span><span class="v" id="r-allow">—</span>
+      <span class="k">静态候选 IP</span><span class="v" id="r-seed">—</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-h"><span>选优模式</span></div>
+    <div class="src">
+      <div class="info">
+        <div class="name">非优选模式 <span class="v dim" id="r-pinned">—</span></div>
+        <div class="desc">开启后不做 DoH 解析与并发探测，域名只连各源 hosts 里绑定的 IP。中继仍监听本地转发，Edge 等自带 DoH 的浏览器照常走中继。</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="sw-nonopt">
+        <span class="track"></span>
+      </label>
+    </div>
+    <div class="note" id="r-mode-note"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-h"><span>规则更新</span></div>
+    <div class="rows">
+      <span class="k">上次更新</span><span class="v" id="u-last">—</span>
+      <span class="k">定时</span><span class="v" id="u-time">—</span>
+      <span class="k">主来源</span><span class="v mono dim" id="u-src">—</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-h"><span>下载源</span></div>
+    <div class="src">
+      <div class="info">
+        <div class="name">源一 · ineo6/hosts <span class="v dim" id="u-src1">—</span></div>
+        <div class="desc">域名覆盖广。只提供加速域名清单，不提供静态候选 IP。</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="sw-src1">
+        <span class="track"></span>
+      </label>
+    </div>
+    <div class="src">
+      <div class="info">
+        <div class="name">源二 · GitHub520 <span class="v dim" id="u-src2">—</span></div>
+        <div class="desc">IP 经可用性验证。提供中继静态候选 IP，DoH/UDP 全失败时的兜底。</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="sw-src2">
+        <span class="track"></span>
+      </label>
+    </div>
+    <div class="note" id="src-note"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-h"><span>操作</span></div>
+    <div class="actions">
+      <button class="btn" id="btn-refresh">刷新状态</button>
+      <button class="btn pri" id="btn-update">立即更新</button>
+      <button class="btn" id="btn-remount">重新挂载</button>
+    </div>
+    <div class="note" id="act-note"></div>
+  </div>
+
+</div>
+
+<!-- ============ 访问日志 ============ -->
+<div class="panel" id="p-access">
+  <div class="stats">
+    <div class="stat"><div class="n" id="s-total">0</div><div class="l">转发成功</div></div>
+    <div class="stat"><div class="n" id="s-block">0</div><div class="l">白名单拦截</div></div>
+    <div class="stat"><div class="n" id="s-fail">0</div><div class="l">连接失败</div></div>
+  </div>
+
+  <div class="toolbar">
+    <label><input type="checkbox" id="f-relay" checked> 仅看加速域名</label>
+    <select id="f-limit">
+      <option value="100">最近 100 条</option>
+      <option value="300" selected>最近 300 条</option>
+      <option value="800">最近 800 条</option>
+    </select>
+  </div>
+  <div class="logbox" id="access-log"><div class="empty">加载中…</div></div>
+  <div class="note">绿色为经中继成功转发的请求，橙色为不在白名单被拒绝，红色为上游连接失败。日志时间为 UTC。</div>
+</div>
+
+<!-- ============ 模块日志 ============ -->
+<div class="panel" id="p-module">
+  <div class="toolbar">
+    <select id="m-which">
+      <option value="update">更新 / 挂载日志</option>
+      <option value="relay">中继运行日志</option>
+    </select>
+    <label><input type="checkbox" id="m-tail" checked> 只看最近 200 行</label>
+  </div>
+  <div class="logbox" id="module-log"><div class="empty">加载中…</div></div>
+</div>
+
+</div></div>
+
+<script>
+"use strict";
+
+const MOD = "/data/adb/modules/github_hosts_boost";
+const WEB = MOD + "/webroot";
+
+/* ---------- ksu.exec 封装（协议同 ZygiskNext）---------- */
+let cbSeq = 0;
+function exec(cmd, opts) {
+  return new Promise((resolve, reject) => {
+    if (typeof ksu === "undefined" || !ksu.exec) {
+      reject(new Error("当前管理器不支持 WebUI exec 接口"));
+      return;
+    }
+    const name = "wb_cb_" + Date.now() + "_" + (cbSeq++);
+    window[name] = (errno, stdout, stderr) => {
+      delete window[name];
+      resolve({ errno, stdout: stdout || "", stderr: stderr || "" });
+    };
+    try {
+      ksu.exec(cmd, JSON.stringify(opts || {}), name);
+    } catch (e) {
+      delete window[name];
+      reject(e);
+    }
+  });
+}
+
+async function sh(script) {
+  const r = await exec("sh " + script, { cwd: MOD });
+  return r;
+}
+
+function $(id) { return document.getElementById(id); }
+function setText(id, v) { const el = $(id); if (el) el.textContent = v; }
+
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1048576).toFixed(2) + " MB";
+}
+
+function setBadge(id, textId, cls, text) {
+  const b = $(id);
+  if (b) b.className = "badge " + cls;
+  setText(textId, text);
+}
+
+/* ---------- 状态 ---------- */
+let lastStatus = null;
+
+async function loadStatus() {
+  const box = $("errbox");
+  box.innerHTML = "";
+  try {
+    const r = await sh(WEB + "/status.sh");
+    if (r.errno !== 0 && !r.stdout.trim()) {
+      throw new Error(r.stderr.trim() || "采集失败 (errno " + r.errno + ")");
+    }
+    const txt = r.stdout.trim();
+    const start = txt.indexOf("{");
+    const data = JSON.parse(txt.slice(start));
+    lastStatus = data;
+    renderStatus(data);
+  } catch (e) {
+    box.innerHTML = '<div class="err-box">状态采集失败：' + escapeHtml(String(e.message || e)) + "</div>";
+  }
+}
+
+function renderStatus(d) {
+  setText("ver", d.version || "—");
+
+  /* 挂载 */
+  const m = d.mount;
+  if (m.state === "ours") setBadge("m-badge", "m-text", "ok", m.text);
+  else if (m.state === "other") setBadge("m-badge", "m-text", "warn", m.text);
+  else setBadge("m-badge", "m-text", "err", m.text);
+
+  setText("e-rules", Number(d.effective.rules).toLocaleString() + " 条");
+  setText("e-relay", Number(d.effective.relay) + " 条 → 127.0.0.1");
+  setText("e-bytes", fmtBytes(d.effective.bytes));
+  setText("m-src", m.source || "（系统原始）");
+
+  /* 健康检查 */
+  const checks = [];
+  const e = d.effective, mg = d.merged;
+
+  if (mg.bytes > 0 && mg.nonzero < mg.bytes) {
+    checks.push(["err", "合并文件内容损坏", "含 NUL 字节：" + fmtBytes(mg.nonzero) + " / " + fmtBytes(mg.bytes) + " 有效"]);
+  } else {
+    checks.push(["ok", "合并文件内容完整", fmtBytes(mg.nonzero) + " 有效字节，无 NUL 污染"]);
+  }
+
+  if (mg.foreignBind === 1) {
+    checks.push(["err", "检测到外来 bind", "merged_hosts 被其他模块挂载覆盖，写入会污染对方文件"]);
+  } else {
+    checks.push(["ok", "merged_hosts 无外来挂载", "写入不会污染其他模块"]);
+  }
+
+  if (mg.ctxOk === 1) {
+    checks.push(["ok", "SELinux 上下文正确", "system_file，netd 可读取"]);
+  } else {
+    checks.push(["err", "SELinux 上下文异常", "非 system_file，netd 读不到规则"]);
+  }
+
+  if (m.state === "ours") {
+    checks.push(["ok", "hosts 由本模块挂载", "加速规则已生效"]);
+  } else {
+    checks.push(["warn", "hosts 未由本模块挂载", "GitHub 加速未生效"]);
+  }
+
+  if (d.relay.state === "running" && d.relay.listening > 0) {
+    checks.push(["ok", "中继监听正常", "127.0.0.1:443 已就绪"]);
+  } else if (d.relay.state === "running") {
+    checks.push(["warn", "中继进程在但端口未监听", "PID " + (d.relay.pid || "?")]);
+  } else {
+    checks.push(["err", "中继未运行", "hosts 指向 127.0.0.1 但无人转发，访问会全部失败"]);
+  }
+
+  if (d.effective.relay > 0 && d.relay.state !== "running") {
+    checks.push(["err", "规则与中继不匹配", "hosts 有中继记录但中继未运行"]);
+  }
+
+  const co = d.coexist;
+  if (co.module) {
+    // 判定对方规则是否完整保留：
+    // 以「生效规则数 >= 对方源文件规则数」为准。
+    // 不能用 other_module_effective —— 当 hosts 已由本模块接管时，
+    // 对方「挂载归属」必然不是它，但它的规则其实被完整叠加进来了。
+    if (co.rules > 0 && e.rules >= co.rules) {
+      checks.push(["ok", "对方规则完整保留", co.module + " 的 " + Number(co.rules).toLocaleString() + " 条规则全部生效"]);
+    } else if (co.rules > 0) {
+      checks.push(["err", "对方规则丢失", "源文件 " + Number(co.rules).toLocaleString() + " 条，生效仅 " + Number(e.rules).toLocaleString() + " 条"]);
+    } else {
+      checks.push(["warn", "对方规则源文件为空", co.module + " 的规则文件读取失败或为空"]);
+    }
+  }
+
+  $("checks").innerHTML = checks.map(c =>
+    '<div class="check ' + c[0] + '"><span class="ic">' + (c[0] === "ok" ? "✓" : c[0] === "warn" ? "!" : "×") +
+    '</span><span class="tx"><b>' + escapeHtml(c[1]) + "</b><span>" + escapeHtml(c[2]) + "</span></span></div>"
+  ).join("");
+
+  /* 共存卡片 */
+  if (co.module) {
+    $("co-card").style.display = "";
+    setText("co-mod", co.module);
+    setText("co-rules", Number(co.rules).toLocaleString() + " 条");
+    setText("co-src", co.source || "—");
+    // 叠加模式判定：对方规则是否真的在生效 hosts 里
+    if (co.rules > 0 && e.rules >= co.rules) {
+      setBadge("co-badge", "co-text", "ok", "叠加模式");
+      $("co-note").textContent = "本模块读取对方源文件作为基底，再追加中继规则。双方规则同时生效。";
+    } else if (co.rules > 0) {
+      setBadge("co-badge", "co-text", "err", "对方规则丢失");
+      $("co-note").textContent = "对方源文件有 " + Number(co.rules).toLocaleString() + " 条规则，但生效 hosts 中只有 " + Number(e.rules).toLocaleString() + " 条。点「重新挂载」可恢复。";
+    } else {
+      setBadge("co-badge", "co-text", "warn", "独占模式");
+      $("co-note").textContent = "未读到对方规则源文件，本模块按独占模式处理。";
+    }
+  } else {
+    $("co-card").style.display = "none";
+  }
+
+  /* 中继 */
+  const r = d.relay;
+  if (r.state === "running") setBadge("r-badge", "r-text", "ok", "运行中");
+  else setBadge("r-badge", "r-text", "err", "已停止");
+  setText("r-pid", r.pid ? "PID " + r.pid : "—");
+  setText("r-listen", r.listening > 0 ? "已监听" : "未监听");
+  setText("r-allow", Number(r.allowlist) + " / " + Number(r.domains) + " 个域名");
+  if (r.seedEnabled === 1) {
+    setText("r-seed", Number(r.seeds || 0) + " 条静态候选");
+  } else {
+    setText("r-seed", "已停用");
+  }
+
+  /* 选优模式 */
+  const nonOpt = r.nonOptimal === 1;
+  const swNon = $("sw-nonopt");
+  if (swNon) swNon.checked = nonOpt;
+  setText("r-pinned", nonOpt ? Number(r.pinned || 0) + " 条绑定" : "未启用");
+  const modeNote = $("r-mode-note");
+  if (modeNote) {
+    /* 配置与运行中实例不符时必须明确告警：进程可能带着过期参数在服务，
+       此时开关看似生效、实际没有。 */
+    const live = r.liveMode || "none";
+    const mismatch =
+      (live === "optimal" && nonOpt) || (live === "nonoptimal" && !nonOpt);
+    modeNote.classList.toggle("warn", mismatch);
+    if (live === "none") {
+      modeNote.textContent = "中继未在运行 —— hosts 指向的 127.0.0.1 无人转发，GitHub 将不可达。";
+    } else if (mismatch) {
+      modeNote.textContent =
+        "配置与运行中的中继不一致：配置为" +
+        (nonOpt ? "非优选" : "优选") +
+        "，实际运行的是" +
+        (live === "nonoptimal" ? "非优选" : "优选") +
+        "模式。切换开关或等待守护进程自愈即可修正。";
+    } else {
+      modeNote.textContent = nonOpt
+        ? "当前：非优选模式 —— 域名与 IP 严格绑定，不解析不探测。IP 失效时只能等下一次更新。"
+        : "当前：优选模式 —— DoH 实时解析并并发探测选最快，IP 失效可自动换节点。";
+    }
+  }
+
+  /* 更新 */
+  const u = d.update;
+  setText("u-last", u.last || "从未更新");
+  setText("u-time", u.enabled === 1 ? "每天 " + u.time : "已停用");
+  setText("u-src", u.source || "—");
+  const s = d.sources;
+  if (s) {
+    setText("u-src1", Number(s.src1 || 0) + " 条");
+    setText("u-src2", Number(s.src2 || 0) + " 条");
+    const sw1 = $("sw-src1"), sw2 = $("sw-src2");
+    if (sw1) sw1.checked = s.src1Enabled === 1;
+    if (sw2) sw2.checked = s.src2Enabled === 1;
+  }
+}
+
+/* ---------- 源开关 ---------- */
+// 切换后要重新生成域名清单与静态候选并重启中继，耗时几秒，
+// 期间禁用两个开关，避免并发切换把配置写乱。
+async function toggleSource(which, on) {
+  const sw1 = $("sw-src1"), sw2 = $("sw-src2");
+  const note = $("src-note");
+  if (sw1) sw1.disabled = true;
+  if (sw2) sw2.disabled = true;
+  note.textContent = "正在切换并重启中继…";
+  try {
+    const r = await sh(WEB + "/toggle_source.sh " + which + " " + (on ? 1 : 0));
+    const out = (r.stdout || "").trim();
+    note.textContent = r.errno === 0 ? out : "切换失败：" + out;
+  } catch (e) {
+    note.textContent = "切换失败：" + String(e.message || e);
+  }
+  if (sw1) sw1.disabled = false;
+  if (sw2) sw2.disabled = false;
+  await loadStatus();
+}
+
+/* ---------- 非优选模式开关 ---------- */
+// 切换要重建绑定表并重启中继，期间禁用开关。
+// 失败时必须把开关拨回原状，否则 UI 会显示一个实际未生效的状态。
+async function toggleNonOptimal(on) {
+  const sw = $("sw-nonopt");
+  const note = $("r-mode-note");
+  if (sw) sw.disabled = true;
+  note.textContent = "正在切换并重启中继…";
+  try {
+    const r = await sh(WEB + "/toggle_nonoptimal.sh " + (on ? 1 : 0));
+    const out = (r.stdout || "").trim();
+    note.textContent = r.errno === 0 ? out : "切换失败：" + out;
+    if (r.errno !== 0 && sw) sw.checked = !on;
+  } catch (e) {
+    note.textContent = "切换失败：" + String(e.message || e);
+    if (sw) sw.checked = !on;
+  }
+  if (sw) sw.disabled = false;
+  await loadStatus();
+}
+
+/* ---------- 访问日志 ---------- */
+let lastAccess = null;
+
+async function loadAccess() {
+  const box = $("access-log");
+  try {
+    const r = await sh(WEB + "/access.sh");
+    const txt = r.stdout;
+    const start = txt.indexOf("{");
+    const data = JSON.parse(txt.slice(start));
+    lastAccess = data;
+    renderAccess(data);
+  } catch (e) {
+    box.innerHTML = '<div class="empty">读取失败：' + escapeHtml(String(e.message || e)) + "</div>";
+  }
+}
+
+function renderAccess(d) {
+  setText("s-total", Number(d.relay || 0).toLocaleString());
+  setText("s-block", Number(d.blocked || 0).toLocaleString());
+  setText("s-fail", Number(d.failed || 0).toLocaleString());
+
+  const onlyRelay = $("f-relay").checked;
+  const limit = Number($("f-limit").value) || 300;
+  let rows = d.lines || [];
+  if (onlyRelay) rows = rows.filter(l => l.kind === "relay" || l.kind === "fail");
+  rows = rows.slice(-limit);
+
+  if (!rows.length) {
+    $("access-log").innerHTML = '<div class="empty">暂无记录</div>';
+    return;
+  }
+  $("access-log").innerHTML = rows.map(l =>
+    '<span class="logline ' + (l.kind || "") + '">' + escapeHtml(l.text) + "</span>"
+  ).join("");
+  const box = $("access-log");
+  box.scrollTop = box.scrollHeight;
+}
+
+/* ---------- 模块日志 ---------- */
+async function loadModule() {
+  const box = $("module-log");
+  try {
+    const which = $("m-which").value;
+    const tail = $("m-tail").checked ? "200" : "2000";
+    const r = await exec("tail -n " + tail + " " + MOD + "/logs/" + which + ".log", {});
+    const txt = r.stdout.trim();
+    if (!txt) { box.innerHTML = '<div class="empty">日志为空</div>'; return; }
+    box.textContent = txt;
+    box.scrollTop = box.scrollHeight;
+  } catch (e) {
+    box.innerHTML = '<div class="empty">读取失败：' + escapeHtml(String(e.message || e)) + "</div>";
+  }
+}
+
+/* ---------- 操作 ---------- */
+async function runAction(label, script, noteId) {
+  const note = $(noteId);
+  note.textContent = label + "中…";
+  try {
+    const r = await sh(script);
+    const out = (r.stdout || "").trim();
+    note.textContent = label + (r.errno === 0 ? "完成" : "失败") + (out ? "：" + out.slice(0, 200) : "");
+  } catch (e) {
+    note.textContent = label + "失败：" + String(e.message || e);
+  }
+  await loadStatus();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+/* ---------- 事件绑定 ---------- */
+document.querySelectorAll(".tab").forEach(t => {
+  t.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach(x => x.classList.remove("on"));
+    document.querySelectorAll(".panel").forEach(x => x.classList.remove("on"));
+    t.classList.add("on");
+    $("p-" + t.dataset.p).classList.add("on");
+    if (t.dataset.p === "access") loadAccess();
+    if (t.dataset.p === "module") loadModule();
+  });
+});
+
+$("btn-refresh").addEventListener("click", () => { $("act-note").textContent = ""; loadStatus(); });
+$("btn-update").addEventListener("click", () => runAction("更新", MOD + "/action.sh", "act-note"));
+$("btn-remount").addEventListener("click", () => runAction("重新挂载", MOD + "/apply_now.sh", "act-note"));
+$("f-relay").addEventListener("change", () => { if (lastAccess) renderAccess(lastAccess); });
+$("f-limit").addEventListener("change", () => { if (lastAccess) renderAccess(lastAccess); });
+$("m-which").addEventListener("change", loadModule);
+$("sw-src1").addEventListener("change", e => toggleSource(1, e.target.checked));
+$("sw-src2").addEventListener("change", e => toggleSource(2, e.target.checked));
+$("sw-nonopt").addEventListener("change", e => toggleNonOptimal(e.target.checked));
+$("m-tail").addEventListener("change", loadModule);
+
+loadStatus();
+</script>
+</body>
+</html>

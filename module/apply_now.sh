@@ -39,7 +39,9 @@ fi
 echo ""
 echo "[2/3] 生成合并 hosts ..."
 backup_system_hosts
-build_merged || { echo "[失败] 合并 hosts 失败"; exit 1; }
+# 注意：不要在这里直接调 build_merged。
+# 合并策略（叠加 / 独占）必须由 mount_hosts 统一判定 ——
+# 若此处先按独占模式写一次，会绕过共存检测并可能写坏其他模块的规则文件。
 
 echo ""
 echo "[3/3] 挂载 ..."

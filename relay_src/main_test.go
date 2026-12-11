@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -355,4 +356,839 @@ func TestRelayBlocksDomainOutsideAllowlist(t *testing.T) {
 	if resolved {
 		t.Fatal("relay resolved a blocked domain; it must reject before resolving")
 	}
+}
+
+// TestProbeUpstreamRejectsTLSAlert 验证核心修复：节点回 TLS alert 时必须判失败。
+// 实测踩坑：只读 1 个字节就判成功，会让 api.github.com 的节点被当成
+// github.com 的可用节点，浏览器拿到 "Whoa there! invalid request"。
+func TestProbeUpstreamRejectsTLSAlert(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		_, _ = conn.Read(buf)
+		// TLS alert: ContentType 0x15
+		_, _ = conn.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28})
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	conn, err := probeUpstream(context.Background(), addr.IP, addr.Port, []byte("hello"))
+	if err == nil {
+		conn.Close()
+		t.Fatal("expected probeUpstream to reject a TLS alert response")
+	}
+	if !errors.Is(err, errTLSAlert) {
+		t.Fatalf("expected errTLSAlert, got %v", err)
+	}
+}
+
+// TestProbeUpstreamAcceptsHandshake 验证正常的 ServerHello 仍然被接受，
+// 且探测时读掉的字节会原样回放给客户端。
+func TestProbeUpstreamAcceptsHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	header := []byte{0x16, 0x03, 0x03, 0x00, 0x2a}
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write(header)
+		_, _ = conn.Write([]byte("payload"))
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	conn, err := probeUpstream(context.Background(), addr.IP, addr.Port, []byte("hello"))
+	if err != nil {
+		t.Fatalf("expected handshake to be accepted, got %v", err)
+	}
+	defer conn.Close()
+
+	// 探测读掉的 5 字节必须回放，不能丢
+	got := make([]byte, len(header))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, header) {
+		t.Fatalf("probe consumed bytes were not replayed: got %x want %x", got, header)
+	}
+}
+
+// TestUpstreamIP 验证从连接地址解析出 IP。
+func TestUpstreamIP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			conn.Close()
+		}
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ip := upstreamIP(conn)
+	if ip == nil || ip.String() != "127.0.0.1" {
+		t.Fatalf("expected 127.0.0.1, got %v", ip)
+	}
+}
+
+// TestPrefixedConnReplaysPending 验证探测阶段读掉的字节会先于底层数据返回。
+//
+// 注意：这里刻意不用 io.Copy 断言 —— 实测验证过，prefixedConn 嵌入的是
+// net.Conn 接口（不含 WriteTo），io.Copy 本来就走 Read 路径，
+// 用 io.Copy 写断言属于假阳性测试，禁用 WriteTo 后依然通过。
+// 真正要守住的是 Read 的回放顺序。
+func TestPrefixedConnReplaysPending(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	body := []byte("BODY-AFTER-HEADER")
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = conn.Write(body)
+		time.Sleep(300 * time.Millisecond)
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	pending := []byte{0x16, 0x03, 0x03, 0x00, 0x2a}
+	pc := &prefixedConn{Conn: conn, pending: pending}
+
+	// 第一批 Read 必须只返回 pending，且不消耗底层数据
+	first := make([]byte, 16)
+	n, err := pc.Read(first)
+	if err != nil {
+		t.Fatalf("first Read failed: %v", err)
+	}
+	if !bytes.Equal(first[:n], pending) {
+		t.Fatalf("pending not replayed first: got %x want %x", first[:n], pending)
+	}
+
+	// 之后才轮到底层数据
+	rest := make([]byte, len(body))
+	if _, err := io.ReadFull(pc, rest); err != nil {
+		t.Fatalf("reading underlying data failed: %v", err)
+	}
+	if !bytes.Equal(rest, body) {
+		t.Fatalf("underlying data mismatch: got %x want %x", rest, body)
+	}
+}
+
+// TestGoodIPsArePerDomain 验证好/坏节点记录按域名隔离：
+// avatars 的好节点不得让 github.com 优先采用它（它不服务 github.com，
+// 会导致 Fastly "unknown domain"）。
+func TestGoodIPsArePerDomain(t *testing.T) {
+	ip := net.ParseIP("185.199.111.133")
+	if ip == nil {
+		t.Fatal("bad test IP")
+	}
+
+	blacklistMu.Lock()
+	badIPs = map[string]time.Time{}
+	goodIPs = map[string]time.Time{}
+	blacklistMu.Unlock()
+
+	markGood("avatars.githubusercontent.com", ip)
+
+	if !isKnownGood("avatars.githubusercontent.com", ip) {
+		t.Fatal("expected the IP to be good for its own domain")
+	}
+	if isKnownGood("github.com", ip) {
+		t.Fatal("good IP leaked across domains: github.com must not treat it as good")
+	}
+	if isBlacklisted("github.com", ip) {
+		t.Fatal("unexpected blacklist state for github.com")
+	}
+
+	blacklist("github.com", ip)
+	if !isBlacklisted("github.com", ip) {
+		t.Fatal("expected blacklist for github.com")
+	}
+	if isBlacklisted("avatars.githubusercontent.com", ip) {
+		t.Fatal("blacklist leaked across domains")
+	}
+
+	blacklistMu.Lock()
+	badIPs = map[string]time.Time{}
+	goodIPs = map[string]time.Time{}
+	blacklistMu.Unlock()
+}
+
+// TestSeedIPsLookup 验证静态候选池的解析与查表。
+func TestSeedIPsLookup(t *testing.T) {
+	seeds := NewSeedIPs()
+	seeds.Add("github.com", "20.205.243.166")
+	seeds.Add("github.com", "140.82.112.25")
+	// 重复 IP 应被去重
+	seeds.Add("github.com", "20.205.243.166")
+	// 非法条目必须忽略，不能污染候选池
+	seeds.Add("github.com", "not-an-ip")
+	seeds.Add("", "1.2.3.4")
+	seeds.Add("api.github.com", "20.205.243.168")
+
+	got := seeds.Lookup("github.com")
+	if len(got) != 2 {
+		t.Fatalf("expected 2 deduped seeds for github.com, got %d (%v)", len(got), got)
+	}
+	if got[0].String() != "20.205.243.166" || got[1].String() != "140.82.112.25" {
+		t.Fatalf("unexpected seed order/content: %v", got)
+	}
+
+	if len(seeds.Lookup("api.github.com")) != 1 {
+		t.Fatal("expected one seed for api.github.com")
+	}
+	if seeds.Lookup("unknown.example.com") != nil {
+		t.Fatal("expected nil for a domain without seeds")
+	}
+	// 大小写与末尾点必须归一化
+	if len(seeds.Lookup("GitHub.COM.")) != 2 {
+		t.Fatal("lookup must be case- and trailing-dot-insensitive")
+	}
+	if seeds.Len() != 2 {
+		t.Fatalf("expected 2 domains with seeds, got %d", seeds.Len())
+	}
+}
+
+// TestLoadSeedFile 验证文件加载：注释、空行、内联注释、格式错误都要处理好。
+func TestLoadSeedFile(t *testing.T) {
+	content := `# 由模块生成
+# 格式：域名 IP
+github.com 20.205.243.166
+github.com 20.205.243.166   # 重复项
+
+api.github.com 20.205.243.168
+badline-without-ip
+raw.githubusercontent.com 185.199.110.133
+`
+	path := filepath.Join(t.TempDir(), "seeds.txt")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	seeds, err := loadSeedFile(path)
+	if err != nil {
+		t.Fatalf("loadSeedFile failed: %v", err)
+	}
+	if len(seeds.Lookup("github.com")) != 1 {
+		t.Fatal("duplicate and inline comment handling is wrong for github.com")
+	}
+	if len(seeds.Lookup("api.github.com")) != 1 {
+		t.Fatal("api.github.com seed missing")
+	}
+	if len(seeds.Lookup("raw.githubusercontent.com")) != 1 {
+		t.Fatal("raw.githubusercontent.com seed missing")
+	}
+	if seeds.Len() != 3 {
+		t.Fatalf("expected 3 domains, got %d", seeds.Len())
+	}
+}
+
+// TestSeedFallbackWhenResolveFails 验证核心行为：DoH/UDP 全部失败时，
+// 中继必须用静态池兜底，而不是让请求挂死。
+func TestSeedFallbackWhenResolveFails(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// 假上游：收到任何数据都回一个合法的 TLS Handshake record
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x2a})
+				time.Sleep(200 * time.Millisecond)
+			}(conn)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	seeds := NewSeedIPs()
+	seeds.Add("github.com", addr.IP.String())
+
+	relay := &Relay{
+		resolve: func(context.Context, string) ([]net.IP, error) {
+			return nil, errors.New("all DoH and UDP servers timed out")
+		},
+		verbose:      true,
+		allowed:      NewDomainAllowlist([]string{"github.com"}),
+		seeds:        seeds,
+		allowPrivate: true,
+	}
+
+	client, server := net.Pipe()
+	go relay.handle(server, addr.Port, true)
+
+	hello := buildTestClientHello(t, "github.com")
+	if _, err := client.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	head := make([]byte, 5)
+	if _, err := io.ReadFull(client, head); err != nil {
+		t.Fatalf("relay did not fall back to the static seed: %v", err)
+	}
+	if head[0] != 0x16 {
+		t.Fatalf("expected a TLS handshake record from the seeded upstream, got %x", head[0])
+	}
+	client.Close()
+}
+
+// buildTestClientHello 构造一个带 SNI 的最小 TLS ClientHello。
+func buildTestClientHello(t *testing.T, serverName string) []byte {
+	t.Helper()
+	sni := []byte(serverName)
+	// ServerNameList: type(1) + length(2) + name_type(1) + name_len(2) + name
+	sniEntry := append([]byte{0x00, byte(len(sni) >> 8), byte(len(sni))}, sni...)
+	sniList := append([]byte{byte(len(sniEntry) >> 8), byte(len(sniEntry))}, sniEntry...)
+	sniExt := append([]byte{0x00, 0x00, byte(len(sniList) >> 8), byte(len(sniList))}, sniList...)
+
+	extensions := sniExt
+	body := []byte{0x03, 0x03}                  // legacy_version
+	body = append(body, make([]byte, 32)...)    // random
+	body = append(body, 0x00)                   // session_id length
+	body = append(body, 0x00, 0x02, 0x00, 0x2f) // cipher suites
+	body = append(body, 0x01, 0x00)             // compression methods
+	body = append(body, byte(len(extensions)>>8), byte(len(extensions)))
+	body = append(body, extensions...)
+
+	handshake := append([]byte{0x01, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
+	record := append([]byte{0x16, 0x03, 0x01, byte(len(handshake) >> 8), byte(len(handshake))}, handshake...)
+	return record
+}
+
+// TestInvalidateCache 验证 DNS 缓存能被主动作废。
+func TestInvalidateCache(t *testing.T) {
+	r := NewResolver()
+	ips := []net.IP{net.ParseIP("20.205.243.166")}
+	r.cacheSuccess("github.com", ips, 300)
+
+	if _, ok := r.cache["github.com"]; !ok {
+		t.Fatal("expected the entry to be cached")
+	}
+	r.Invalidate("github.com")
+	if _, ok := r.cache["github.com"]; ok {
+		t.Fatal("expected Invalidate to drop the cached entry")
+	}
+	// 重复作废不应 panic
+	r.Invalidate("github.com")
+	r.Invalidate("never-cached.example.com")
+}
+
+// TestRelayRetriesAfterCandidatesFail 验证核心修复：候选全部连不上时，
+// 中继必须作废 DNS 缓存并重新解析再试一次，而不是直接失败。
+//
+// 没有这个重试时，缓存里的失效 IP 会被复用直到 TTL 到期
+// （实测 15s~5min），表现为「刚启动能访问，几分钟后全部超时」。
+func TestRelayRetriesAfterCandidatesFail(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x2a})
+				time.Sleep(200 * time.Millisecond)
+			}(conn)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	good := net.ParseIP("127.0.0.1")
+	dead := net.ParseIP("192.0.2.1") // TEST-NET-1，必然连不上
+
+	var calls int
+	var invalidated []string
+	relay := &Relay{
+		resolve: func(context.Context, string) ([]net.IP, error) {
+			calls++
+			if calls == 1 {
+				// 首次解析只给一个死 IP（模拟缓存里的失效节点）
+				return []net.IP{dead}, nil
+			}
+			return []net.IP{good}, nil
+		},
+		invalidate: func(domain string) {
+			invalidated = append(invalidated, domain)
+		},
+		allowed:      NewDomainAllowlist([]string{"github.com"}),
+		allowPrivate: true,
+	}
+
+	client, server := net.Pipe()
+	go relay.handle(server, addr.Port, true)
+
+	if _, err := client.Write(buildTestClientHello(t, "github.com")); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(8 * time.Second))
+	head := make([]byte, 5)
+	if _, err := io.ReadFull(client, head); err != nil {
+		t.Fatalf("relay did not retry with a fresh resolution: %v", err)
+	}
+	if head[0] != 0x16 {
+		t.Fatalf("expected a TLS handshake record, got %x", head[0])
+	}
+	if calls < 2 {
+		t.Fatalf("expected the relay to re-resolve, resolve called %d time(s)", calls)
+	}
+	if len(invalidated) == 0 || invalidated[0] != "github.com" {
+		t.Fatalf("expected the DNS cache for github.com to be invalidated, got %v", invalidated)
+	}
+	client.Close()
+}
+
+// TestPinnedIPsLookup 验证严格绑定只做精确域名匹配。
+func TestPinnedIPsLookup(t *testing.T) {
+	pinned := NewPinnedIPs()
+	pinned.Add("github.com", "140.82.113.3")
+	pinned.Add("raw.githubusercontent.com", "185.199.110.133")
+	// 重复 IP 应去重
+	pinned.Add("github.com", "140.82.113.3")
+
+	got := pinned.Lookup("github.com")
+	if len(got) != 1 || !got[0].Equal(net.ParseIP("140.82.113.3")) {
+		t.Fatalf("expected one bound address for github.com, got %v", got)
+	}
+	if len(pinned.Lookup("api.github.com")) != 0 {
+		t.Fatal("pinned lookup must be exact-match only, no suffix matching")
+	}
+	if !pinned.Lookup("GitHub.COM.")[0].Equal(net.ParseIP("140.82.113.3")) {
+		t.Fatal("domain must be normalised (lowercase, no trailing dot)")
+	}
+	if pinned.Len() != 2 {
+		t.Fatalf("expected 2 domains, got %d", pinned.Len())
+	}
+}
+
+// TestPinnedIPsIgnoresMalformed 验证非法条目被忽略且不会 panic。
+func TestPinnedIPsIgnoresMalformed(t *testing.T) {
+	pinned := NewPinnedIPs()
+	pinned.Add("", "1.2.3.4")
+	pinned.Add("github.com", "")
+	pinned.Add("github.com", "not-an-ip")
+	pinned.Add("github.com", "::1") // IPv6 不是本中继支持的候选
+
+	if pinned.Len() != 0 {
+		t.Fatalf("malformed entries must be ignored, got %d domain(s)", pinned.Len())
+	}
+	var nilPinned *PinnedIPs
+	if len(nilPinned.Lookup("github.com")) != 0 {
+		t.Fatal("nil pinned must return nothing")
+	}
+	if nilPinned.Len() != 0 {
+		t.Fatal("nil pinned must report zero domains")
+	}
+	nilPinned.Add("github.com", "1.2.3.4") // 必须不 panic
+}
+
+// TestLoadPinnedFile 验证文件解析与去重。
+func TestLoadPinnedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pinned.txt")
+	content := "# comment\n\n" +
+		"github.com 140.82.113.3\n" +
+		"github.com 20.205.243.166  # inline comment\n" +
+		"raw.githubusercontent.com 185.199.110.133\n" +
+		"malformed\n" +
+		"only-domain\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := loadPinnedFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinned.Len() != 2 {
+		t.Fatalf("expected 2 domains, got %d", pinned.Len())
+	}
+	if len(pinned.Lookup("github.com")) != 2 {
+		t.Fatalf("expected both github.com addresses to be kept, got %v", pinned.Lookup("github.com"))
+	}
+}
+
+// TestDialPinnedUsesBoundAddressInOrder 验证按绑定顺序连接且不并发。
+func TestDialPinnedUsesBoundAddressInOrder(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte("ok"))
+			}(conn)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	// 第一个地址必然连不上，验证会顺序回退到第二个。
+	dead := net.ParseIP("127.0.0.2")
+	conn, err := dialPinned(context.Background(), []net.IP{dead, addr.IP}, addr.Port,
+		[]byte("hello"), true, nil, "github.com")
+	if err != nil {
+		t.Fatalf("expected fallback to the second bound address, got %v", err)
+	}
+	conn.Close()
+}
+
+// TestDialPinnedFailsWhenAllUnavailable 验证全部绑定的地址都不可用时必须失败。
+func TestDialPinnedFailsWhenAllUnavailable(t *testing.T) {
+	dead := net.ParseIP("192.0.2.1") // TEST-NET-1
+	conn, err := dialPinned(context.Background(), []net.IP{dead}, 443,
+		[]byte("hello"), false, nil, "github.com")
+	if err == nil {
+		conn.Close()
+		t.Fatal("expected failure when no bound address is reachable")
+	}
+}
+
+// TestDialPinnedSkipsDenied 验证拒绝列表在非优选模式下依然生效。
+func TestDialPinnedSkipsDenied(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte("ok"))
+			}(conn)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	denied := NewDeniedIPs()
+	denied.Add("github.com", "127.0.0.2")
+
+	conn, err := dialPinned(context.Background(),
+		[]net.IP{net.ParseIP("127.0.0.2"), addr.IP}, addr.Port,
+		[]byte("hello"), true, denied, "github.com")
+	if err != nil {
+		t.Fatalf("expected the non-denied bound address to be used, got %v", err)
+	}
+	conn.Close()
+}
+
+// TestRelayNonOptimalSkipsResolution 验证非优选模式完全不调用解析器。
+func TestRelayNonOptimalSkipsResolution(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte("served-by-pinned-upstream"))
+			}(conn)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	pinned := NewPinnedIPs()
+	pinned.Add("github.com", addr.IP.String())
+
+	var resolveCalls int
+	relay := &Relay{
+		resolve: func(context.Context, string) ([]net.IP, error) {
+			resolveCalls++
+			return nil, errors.New("resolver must not be consulted in non-optimal mode")
+		},
+		allowed:      NewDomainAllowlist([]string{"github.com"}),
+		allowPrivate: true,
+		pinned:       pinned,
+	}
+
+	client, server := net.Pipe()
+	go relay.handle(server, addr.Port, true)
+
+	if _, err := client.Write(buildTestClientHello(t, "github.com")); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(8 * time.Second))
+	buf := make([]byte, 32)
+	n, err := client.Read(buf)
+	if err != nil {
+		t.Fatalf("expected the pinned upstream to respond, got %v", err)
+	}
+	if !strings.Contains(string(buf[:n]), "served-by-pinned-upstream") {
+		t.Fatalf("unexpected upstream payload: %q", string(buf[:n]))
+	}
+	if resolveCalls != 0 {
+		t.Fatalf("non-optimal mode must not resolve, resolver called %d time(s)", resolveCalls)
+	}
+	client.Close()
+}
+
+// TestRelayNonOptimalRejectsUnboundDomain 验证未绑定的域名必须直接拒绝。
+func TestRelayNonOptimalRejectsUnboundDomain(t *testing.T) {
+	pinned := NewPinnedIPs()
+	pinned.Add("github.com", "140.82.113.3")
+
+	relay := &Relay{
+		resolve: func(context.Context, string) ([]net.IP, error) {
+			t.Error("resolver must not be consulted")
+			return nil, nil
+		},
+		allowed:      NewDomainAllowlist([]string{"github.com", "api.github.com"}),
+		allowPrivate: true,
+		pinned:       pinned,
+	}
+
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		relay.handle(server, 443, true)
+		close(done)
+	}()
+
+	if _, err := client.Write(buildTestClientHello(t, "api.github.com")); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 16)
+	if _, err := client.Read(buf); err == nil {
+		t.Fatal("expected an unbound domain to be rejected without any response")
+	}
+	client.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not close the connection for an unbound domain")
+	}
+}
+
+// TestDeniedIPsPerDomain 验证拒绝列表的「按域名」语义。
+// 185.199.108.133 对 github.com 会返回 "500 Domain Not Found"，必须排除；
+// 但它对 avatars / raw 是正常工作的，全局封禁会打掉图片资源。
+func TestDeniedIPsPerDomain(t *testing.T) {
+	denied := NewDeniedIPs()
+	denied.Add("github.com", "185.199.108.133")
+
+	if !denied.Denies("github.com", "185.199.108.133") {
+		t.Fatal("expected github.com to be denied for 185.199.108.133")
+	}
+	if denied.Denies("avatars.githubusercontent.com", "185.199.108.133") {
+		t.Fatal("per-domain rule must not affect other domains")
+	}
+	if denied.Denies("github.com", "20.205.243.166") {
+		t.Fatal("unrelated addresses must not be denied")
+	}
+	// 域名大小写与尾点必须归一化
+	if !denied.Denies("GitHub.COM.", "185.199.108.133") {
+		t.Fatal("domain matching must be case-insensitive and ignore the trailing dot")
+	}
+}
+
+// TestDeniedIPsGlobal 验证不带域名的规则对所有域名生效。
+func TestDeniedIPsGlobal(t *testing.T) {
+	denied := NewDeniedIPs()
+	denied.Add("", "185.199.108.133")
+	denied.Add("*", "185.199.111.133")
+
+	for _, domain := range []string{"github.com", "raw.githubusercontent.com", "avatars.githubusercontent.com"} {
+		if !denied.Denies(domain, "185.199.108.133") {
+			t.Fatalf("expected global rule to apply to %s", domain)
+		}
+		if !denied.Denies(domain, "185.199.111.133") {
+			t.Fatalf("expected wildcard rule to apply to %s", domain)
+		}
+	}
+	if denied.Len() != 2 {
+		t.Fatalf("expected 2 rules, got %d", denied.Len())
+	}
+}
+
+// TestDeniedIPsNilIsSafe 验证空指针不 panic —— 拒绝列表是可选的。
+func TestDeniedIPsNilIsSafe(t *testing.T) {
+	var denied *DeniedIPs
+	if denied.Denies("github.com", "185.199.108.133") {
+		t.Fatal("nil deny list must not deny anything")
+	}
+	if denied.Len() != 0 {
+		t.Fatal("nil deny list must report zero rules")
+	}
+	denied.Add("github.com", "1.2.3.4") // 必须不 panic
+}
+
+// TestLoadDenyFile 验证文件解析：单列=全局，双列=按域名，注释与空行忽略。
+func TestLoadDenyFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "deny.txt")
+	content := "# comment line\n" +
+		"\n" +
+		"185.199.108.133\n" +
+		"github.com 185.199.111.133  # inline comment\n" +
+		"  raw.githubusercontent.com   185.199.109.133  \n" +
+		"not-an-ip\n" +
+		"github.com\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	denied, err := loadDenyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !denied.Denies("anything.example.com", "185.199.108.133") {
+		t.Fatal("single-column entry must be global")
+	}
+	if !denied.Denies("github.com", "185.199.111.133") {
+		t.Fatal("two-column entry must apply to its domain")
+	}
+	if denied.Denies("api.github.com", "185.199.111.133") {
+		t.Fatal("two-column entry must not leak to other domains")
+	}
+	if !denied.Denies("raw.githubusercontent.com", "185.199.109.133") {
+		t.Fatal("whitespace around fields must be tolerated")
+	}
+	if denied.Len() != 3 {
+		t.Fatalf("expected 3 valid rules (malformed lines ignored), got %d", denied.Len())
+	}
+}
+
+// TestDialUpstreamSkipsDeniedIP 验证被拒绝的地址永远不会成为上游，
+// 即使它是唯一候选也要失败而不是绕过。
+func TestDialUpstreamSkipsDeniedIP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x2a})
+				time.Sleep(200 * time.Millisecond)
+			}(conn)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	denied := NewDeniedIPs()
+	denied.Add("github.com", addr.IP.String())
+
+	conn, err := dialUpstream(context.Background(), "github.com",
+		[]net.IP{addr.IP}, addr.Port, []byte("hello"), true, denied)
+	if err == nil {
+		conn.Close()
+		t.Fatal("a denied address must never be used, even as the only candidate")
+	}
+}
+
+// TestDialUpstreamUsesNonDeniedCandidate 验证被拒绝的地址被跳过后，
+// 其余候选仍能正常建立连接。
+func TestDialUpstreamUsesNonDeniedCandidate(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x2a})
+				time.Sleep(200 * time.Millisecond)
+			}(conn)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	denied := NewDeniedIPs()
+	denied.Add("github.com", "127.0.0.2") // 同网段但不在监听
+
+	conn, err := dialUpstream(context.Background(), "github.com",
+		[]net.IP{net.ParseIP("127.0.0.2"), addr.IP}, addr.Port, []byte("hello"), true, denied)
+	if err != nil {
+		t.Fatalf("expected the non-denied candidate to be used, got %v", err)
+	}
+	conn.Close()
 }

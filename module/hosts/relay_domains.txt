@@ -39,3 +39,8 @@ github-com.s3.amazonaws.com
 github-production-release-asset-2e65be.s3.amazonaws.com
 github-production-user-asset-6210df.s3.amazonaws.com
 github-production-repository-file-5c1aeb.s3.amazonaws.com
+
+# ---- 上游 hosts 未收录、但访问 GitHub 必需的域名 ----
+# 下载 release 附件走这个域名；上游清单里没有它，
+# 不加会导致 hosts 指向中继而中继拒绝转发，附件下载失败。
+release-assets.githubusercontent.com

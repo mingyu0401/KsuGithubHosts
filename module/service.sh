@@ -44,13 +44,20 @@ fi
 
 # ---- 等待其他 hosts 模块稳定 ----
 # 叠加模式下必须等对方先完成，否则会顶掉它的规则。
+#
+# 时序要点：去广告模块在 post-fs-data 挂一次，**解锁后还会再挂一次**
+# （mod/kernel_su.sh：等 sys.boot_completed=1 且 /data/media/0/Android/data 可访问）。
+# 它重挂时会 umount + bind，把本模块的挂载整个顶掉。
+# 因此本模块必须等「解锁」这个时间点过去之后再动手 —— 用固定等待时间不可靠，
+# 因为解锁时刻取决于用户何时解锁屏幕。
 _mode="$(conf_get COEXIST_MODE auto)"
 _other=""
 if [ "$_mode" = "auto" ] || [ "$_mode" = "merge" ]; then
   _other="$(detect_other_hosts_module 2>/dev/null)"
 fi
 if [ -n "$_other" ]; then
-  log "service：等待其他 hosts 模块 [$_other] 内容稳定"
+  log "service：检测到其他 hosts 模块 [$_other]，等待解锁后叠加"
+  wait_until_unlocked "$(conf_get COEXIST_UNLOCK_WAIT 300)"
   wait_other_module_settled "$(conf_get COEXIST_WAIT_SECONDS 60)"
 fi
 

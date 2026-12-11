@@ -39,9 +39,17 @@ while true; do
 
   # 中继守护：中继挂掉时 hosts 指向的 127.0.0.1 会导致全部请求失败，
   # 因此中继优先级高于 hosts 挂载自愈。
+  #
+  # 「参数与配置不一致」同样要重启：进程活着但带着过期参数时，
+  # 用户的开关等于没生效（例如配置是非优选、实际在跑优选），
+  # 光靠 relay_alive 判断不出来。
   if [ "$(conf_get RELAY_ENABLE 1)" = "1" ]; then
     if ! relay_alive; then
       log "检测到中继未运行，尝试重启"
+      start_relay >/dev/null 2>&1
+      relay_log_rotate
+    elif ! relay_args_match; then
+      log "检测到中继参数与配置不一致，重启以应用配置"
       start_relay >/dev/null 2>&1
       relay_log_rotate
     fi
@@ -52,9 +60,7 @@ while true; do
   if [ "$(conf_get MOUNT_ENABLE 1)" = "1" ]; then
     _ctx="$(ls -Z "$MERGED_HOSTS" 2>/dev/null)"
     case "$_ctx" in
-      *system_file*)
-        is_our_mount "$_t" || { log "检测到 hosts 未被本模块挂载，尝试恢复"; mount_hosts >/dev/null 2>&1; }
-        ;;
+      *system_file*) : ;;
       *)
         log "检测到合并文件上下文异常，重新生成并挂载"
         umount_hosts >/dev/null 2>&1
@@ -62,21 +68,51 @@ while true; do
         ;;
     esac
 
-    # 共存保护：叠加模式下若去广告规则意外消失（被对方重挂顶掉），
-    # 需要重新叠加，否则去广告会失效。判断依据是生效记录数显著减少。
+    # 合并文件含 NUL 说明写入损坏，必须重新生成，绝不能带着坏文件去自愈
+    if has_nul_bytes "$MERGED_HOSTS"; then
+      log "检测到合并文件含 NUL 字节（写入损坏），重新生成并挂载"
+      umount_hosts >/dev/null 2>&1
+      mount_hosts >/dev/null 2>&1
+    fi
+
+    # 没有任何模块挂载 hosts 时（双方都掉了），按当前策略恢复
+    if ! is_hosts_mounted "$_t"; then
+      log "检测到 hosts 未被任何模块挂载，尝试恢复"
+      mount_hosts >/dev/null 2>&1
+    fi
+
+    # 共存保护：叠加模式下若本模块挂载被对方重挂顶掉，需要重新叠加。
+    # 典型场景：去广告模块在解锁后（或用户手动执行 action.sh）会重新
+    # umount + bind，把本模块的合并文件整个顶掉，此时 GitHub 加速失效。
+    #
+    # 判定前必须先清掉 merged_hosts 路径上的外来 bind：
+    # 对方会把它的 hosts bind 到本模块的 merged_hosts 上，此时 stat 拿到的是
+    # 对方的 inode，is_our_mount 会被误判为「未挂载」，从而无谓地反复重写。
     _mode="$(conf_get COEXIST_MODE auto)"
     if [ "$_mode" = "auto" ] || [ "$_mode" = "merge" ]; then
       _other="$(detect_other_hosts_module 2>/dev/null)"
       if [ -n "$_other" ]; then
-        _cur="$(grep -cvE '^[[:space:]]*(#|$)' "$SYS_HOSTS" 2>/dev/null)"
-        _ours="$(grep -cvE '^[[:space:]]*(#|$)' "$MERGED_HOSTS" 2>/dev/null)"
-        [ -z "$_cur" ] && _cur=0
-        [ -z "$_ours" ] && _ours=0
-        # 本模块规则仅几十条；若当前生效数远小于合并文件，说明被顶掉了
-        if [ "$_ours" -gt 100 ] && [ "$_cur" -lt $((_ours / 2)) ] 2>/dev/null; then
-          log "共存保护：生效记录 $_cur 条远少于合并文件 $_ours 条，重新叠加"
-          umount_hosts >/dev/null 2>&1
-          mount_hosts >/dev/null 2>&1
+        clear_foreign_bind_on_merged "$MERGED_HOSTS" >/dev/null 2>&1
+        if ! is_our_mount "$_t"; then
+          # 只有对方确实还在生效时才重新叠加；对方已停用则按独占模式处理
+          if other_module_effective "$_other"; then
+            log "共存保护：本模块挂载已被 [$_other] 顶掉，重新叠加"
+            mount_hosts >/dev/null 2>&1
+          else
+            log "共存保护：本模块未挂载且 [$_other] 未生效，按独占模式恢复"
+            mount_hosts >/dev/null 2>&1
+          fi
+        fi
+
+        # 对方规则源文件健康度巡检：规则数异常骤减说明其数据可能被污染，
+        # 早发现可以避免「判定对方未生效 → 切独占 → 继续写坏」的自锁。
+        _src="$(find_other_source "$_other" 2>/dev/null)"
+        if [ -n "$_src" ]; then
+          _sn="$(grep -cvE '^[[:space:]]*(#|$)' "$_src" 2>/dev/null)"
+          [ -z "$_sn" ] && _sn=0
+          if [ "$_sn" -lt "$(conf_get COEXIST_MIN_RULES 1000)" ] 2>/dev/null; then
+            log "警告：[$_other] 的规则源文件 $_src 仅 $_sn 条，异常偏少，可能已损坏"
+          fi
         fi
       fi
     fi

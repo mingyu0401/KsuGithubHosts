@@ -2,5 +2,5 @@ id=github_hosts_boost
 name=GitHub Hosts 加速
 version=v2.0.0
 versionCode=200
-author=local
+author=酷安@明雨MY
 description=hosts 指向本地中继 + DoH 动态选优 IP 实现 GitHub 加速。中继按 TLS SNI 取出域名后用 DoH/UDP 解析，并发探测候选 IP 选最快且有响应者，端到端 TLS 不装证书。可解决 Edge/Chrome 自带安全 DNS 绕过 hosts 的问题。每日定时从 ineo6/hosts 同步域名。纯挂载实现：不写系统分区、不动分区镜像、不改 SELinux 状态。

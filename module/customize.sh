@@ -77,10 +77,36 @@ set_perm "$MODPATH/lib/common.sh" 0 0 0755
 set_perm "$MODPATH/lib/update.sh" 0 0 0755
 set_perm "$MODPATH/lib/daemon.sh" 0 0 0755
 set_perm "$MODPATH/lib/relay.sh" 0 0 0755
+set_perm "$MODPATH/lib/coexist.sh" 0 0 0755
 set_perm "$MODPATH/bin/access_relay" 0 0 0755
+# WebUI 采集脚本需可执行（由 ksu.exec 以 sh 调用，权限给足更稳妥）
+set_perm "$MODPATH/webroot/status.sh" 0 0 0755
+set_perm "$MODPATH/webroot/access.sh" 0 0 0755
+set_perm "$MODPATH/webroot/index.html" 0 0 0644
 
 # hosts 文件需与系统 hosts 一致的 SELinux 上下文
 chcon -R u:object_r:system_file:s0 "$MODPATH/hosts" 2>/dev/null
+
+# ---- 与其他 hosts 模块共存的提示 ----
+_other=""
+for _d in /data/adb/modules/*; do
+  [ -d "$_d" ] || continue
+  _id="${_d##*/}"
+  [ "$_id" = "$MODID" ] && continue
+  [ -e "$_d/disable" ] && continue
+  [ -f "$_d/module.prop" ] || continue
+  if [ -f "$_d/system/etc/hosts" ] || find "$_d" -maxdepth 3 -type f \( -iname hosts -o -iname all -o -iname reward \) 2>/dev/null | grep -q .; then
+    _other="$_id"
+    break
+  fi
+done
+if [ -n "$_other" ]; then
+  ui_print ""
+  ui_print "- 检测到其他 hosts 模块 [$_other]"
+  ui_print "  将按 COEXIST_MODE 自动叠加：读取对方规则源文件作基底，"
+  ui_print "  再追加本模块中继规则，双方规则同时生效。"
+  ui_print "  本模块会等屏幕解锁后再挂载，避免被对方重挂顶掉。"
+fi
 
 ui_print ""
 ui_print "- 安装完成"
@@ -88,6 +114,7 @@ ui_print "  覆盖方式：mount --bind（非 systemless，不写系统分区）
 ui_print "  加速方式：本地中继 + DoH 动态选优 IP（端到端 TLS，不装证书）"
 ui_print "  定时更新：每天 $(grep -E '^UPDATE_TIME=' "$MODPATH/conf/config.prop" 2>/dev/null | cut -d= -f2)"
 ui_print ""
+ui_print "  WebUI：管理器模块列表中点「打开」可查看挂载状态与日志"
 ui_print "  可在管理器「操作」中手动立即更新"
 ui_print "  免重启生效：见 README 说明"
 ui_print ""

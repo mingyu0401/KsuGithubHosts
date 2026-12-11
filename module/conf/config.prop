@@ -13,6 +13,12 @@ UPDATE_TIME=04:30
 # 开机/守护进程启动时，若距离上次成功更新超过该天数则立即补更新一次（0=不补）
 BOOT_UPDATE_IF_OLDER_DAYS=1
 
+# ---- 下载源 ----
+# 源一：ineo6/hosts —— 域名覆盖广，主源
+SOURCE1_ENABLE=1
+# 源二：521xueweihan/GitHub520 —— IP 经可用性验证，主要给中继提供静态候选池
+SOURCE2_ENABLE=1
+
 # 单个下载源超时秒数
 SOURCE_TIMEOUT=25
 
@@ -28,14 +34,26 @@ CUSTOM_HOSTS_ENABLE=1
 CONFLICT_TAKEOVER=1
 
 # ---- 与其他 hosts 模块（如去广告模块）共存 ----
-#   merge   = 叠加：读取对方当前生效的 hosts 作为基底，再追加本模块规则。
+#   merge   = 叠加：读取对方规则源文件作为基底，再追加本模块规则。
 #             双方功能同时生效（去广告规则保留 + GitHub 加速生效）。推荐。
 #   replace = 独占：本模块规则 + 系统原始 hosts，会顶掉对方的规则。
-#   auto    = 检测到其他 hosts 模块时用 merge，否则用 replace
+#   auto    = 检测到其他 hosts 模块「已生效」时用 merge，否则用 replace
+# 注意：auto 只在对方「确实已生效」时才叠加。
+#       对方只是装了但没挂载/被禁用时，走独占模式，避免拿到空基底。
 COEXIST_MODE=auto
 
 # 叠加模式下等待其他模块内容稳定的超时秒数
 COEXIST_WAIT_SECONDS=60
+
+# 判定其他模块「已生效」所需的最小规则条数。
+# 系统原始 hosts 只有几行，去广告模块有 1.7 万条，
+# 用量级即可区分「还没挂」与「挂好了」。
+COEXIST_MIN_RULES=1000
+
+# 叠加模式下等待屏幕解锁的超时秒数。
+# 去广告模块会在解锁后重新挂载一次并顶掉本模块，
+# 因此必须等解锁这个时间点过去再动手。固定等待时间不可靠。
+COEXIST_UNLOCK_WAIT=300
 
 # 守护进程轮询间隔秒数（同时用于挂载自愈检查）
 DAEMON_INTERVAL=300
@@ -60,6 +78,31 @@ RELAY_VERBOSE=1
 #   1 = 启用白名单（推荐）
 #   0 = 停用，中继转发所有域名（等同开放代理，不建议）
 RELAY_ALLOWLIST_ENABLE=1
+
+# 静态候选 IP：中继模式下 hosts 里的真实 IP 全部被剔除（指向 127.0.0.1），
+# 真实 IP 靠中继自己用 DoH/UDP 解析。实测 DoH 与 UDP 会同时全部超时，
+# 此时没有静态池就会直接解析失败、请求挂死。
+# 静态池由 hosts/relay_seed_ips.txt 提供（模块自动生成，GitHub520 优先）。
+#   1 = 启用（推荐）
+#   0 = 停用，只用 DoH/UDP
+RELAY_SEED_ENABLE=1
+
+# 拒绝列表：hosts/relay_deny_ips.txt 里列出的地址永不作为上游。
+# 实测 Fastly 边缘用 CN=*.github.io 通配证书应答任何 SNI，SAN 含 github.com，
+# 因此 TLS 握手与证书校验都通过，直到 HTTP 层才返回 "Domain Not Found"。
+# TLS 层无从分辨，只能静态排除。
+#   1 = 启用（推荐）
+#   0 = 停用
+RELAY_DENY_ENABLE=1
+
+# ---- 非优选模式 ----
+# 启用后中继不做 DoH/UDP 解析、不做并发探测选优，
+# 域名只连 hosts/relay_pinned_ips.txt 里严格绑定的 IP（两个源原样映射）。
+# 中继仍然监听 127.0.0.1:80/443 —— 本地转发能力保留，
+# Edge 等自带 DoH 的浏览器解析到 127.0.0.1 后仍由中继转发。
+#   1 = 非优选模式（域名与 IP 严格绑定）
+#   0 = 优选模式（DoH 实时解析 + 并发探测选最快，容错更强）
+RELAY_NONOPTIMAL=0
 
 # 日志文件最大保留字节数（超出则清空重写）
 LOG_MAX_BYTES=524288
