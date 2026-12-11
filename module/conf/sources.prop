@@ -1,0 +1,21 @@
+# GitHub Hosts 源注册表
+# ============================================================
+#  每行一个源，字段用 | 分隔（URL 里不会出现 |）：
+#
+#    ID|名称|校验标记|URL列表|类型
+#
+#    ID        只允许小写字母、数字、下划线；用作文件名 hosts/src_<ID>.txt
+#    名称      WebUI 显示用，可含中文
+#    校验标记  下载内容必须包含的包裹标记；填 - 表示不校验标记，只校验记录数
+#    URL列表   多个地址用空格分隔，按顺序尝试，第一个通过校验的即采用
+#    类型      builtin = 内置源（不可删除）；custom = 用户自行添加（可删除）
+#
+#  修改本文件后无需重启：下次更新或切换源时会重新读取。
+#  WebUI 的「添加源」会自动往这里追加 custom 行。
+# ============================================================
+
+# 源一：ineo6/hosts —— 域名覆盖广，但 IP 不保证对应该域名
+ineo6|ineo6/hosts|GitHub Host Start|https://raw.githubusercontent.com/ineo6/hosts/master/hosts https://fastly.jsdelivr.net/gh/ineo6/hosts@master/hosts https://gcore.jsdelivr.net/gh/ineo6/hosts@master/hosts https://cdn.jsdelivr.net/gh/ineo6/hosts@master/hosts https://github.com/ineo6/hosts/raw/master/hosts https://gitlab.com/ineo6/hosts/-/raw/master/hosts|builtin
+
+# 源二：521xueweihan/GitHub520 —— 每个「域名 -> IP」都来自 DNS 解析并做过连通性测试
+github520|GitHub520|GitHub520 Host Start|https://raw.hellogithub.com/hosts https://raw.githubusercontent.com/521xueweihan/GitHub520/main/hosts https://fastly.jsdelivr.net/gh/521xueweihan/GitHub520@main/hosts https://gcore.jsdelivr.net/gh/521xueweihan/GitHub520@main/hosts https://github.com/521xueweihan/GitHub520/raw/main/hosts|builtin

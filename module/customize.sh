@@ -49,13 +49,21 @@ else
   ui_print "- 已存在系统 hosts 备份，保留"
 fi
 
-# ---- 校验预置规则 ----
-if [ -f "$MODPATH/hosts/github_hosts.txt" ]; then
-  _n="$(grep -cE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+' "$MODPATH/hosts/github_hosts.txt" 2>/dev/null | tr -d ' ')"
-  ui_print "- 预置 GitHub 规则：$_n 条"
+# ---- 校验源注册表与预置规则 ----
+if [ -f "$MODPATH/conf/sources.prop" ]; then
+  _srcs="$(grep -cvE '^[[:space:]]*(#|$)' "$MODPATH/conf/sources.prop" 2>/dev/null | tr -d ' ')"
+  [ -z "$_srcs" ] && _srcs=0
+  ui_print "- 源注册表：$_srcs 个源"
 else
-  abort "! 缺少 hosts/github_hosts.txt"
+  abort "! 缺少 conf/sources.prop"
 fi
+
+for _f in "$MODPATH"/hosts/src_*.txt; do
+  [ -f "$_f" ] || continue
+  _n="$(grep -cE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+' "$_f" 2>/dev/null | tr -d ' ')"
+  [ -z "$_n" ] && _n=0
+  ui_print "- 预置规则 ${_f##*/}：$_n 条"
+done
 
 # ---- 校验中继 ----
 if [ -f "$MODPATH/bin/access_relay" ]; then
@@ -77,11 +85,13 @@ set_perm "$MODPATH/lib/common.sh" 0 0 0755
 set_perm "$MODPATH/lib/update.sh" 0 0 0755
 set_perm "$MODPATH/lib/daemon.sh" 0 0 0755
 set_perm "$MODPATH/lib/relay.sh" 0 0 0755
+set_perm "$MODPATH/lib/sources.sh" 0 0 0755
 set_perm "$MODPATH/lib/coexist.sh" 0 0 0755
 set_perm "$MODPATH/bin/access_relay" 0 0 0755
-# WebUI 采集脚本需可执行（由 ksu.exec 以 sh 调用，权限给足更稳妥）
-set_perm "$MODPATH/webroot/status.sh" 0 0 0755
-set_perm "$MODPATH/webroot/access.sh" 0 0 0755
+# WebUI 采集与操作脚本需可执行（由 ksu.exec 以 sh 调用，权限给足更稳妥）
+for _w in "$MODPATH"/webroot/*.sh; do
+  [ -f "$_w" ] && set_perm "$_w" 0 0 0755
+done
 set_perm "$MODPATH/webroot/index.html" 0 0 0644
 
 # hosts 文件需与系统 hosts 一致的 SELinux 上下文
@@ -111,10 +121,11 @@ fi
 ui_print ""
 ui_print "- 安装完成"
 ui_print "  覆盖方式：mount --bind（非 systemless，不写系统分区）"
-ui_print "  加速方式：本地中继 + DoH 动态选优 IP（端到端 TLS，不装证书）"
-ui_print "  定时更新：每天 $(grep -E '^UPDATE_TIME=' "$MODPATH/conf/config.prop" 2>/dev/null | cut -d= -f2)"
+ui_print "  加速方式：本地中继 + 域名->IP 绑定表（端到端 TLS，不装证书）"
+ui_print "  自动更新：每 $(grep -E '^UPDATE_INTERVAL_HOURS=' "$MODPATH/conf/config.prop" 2>/dev/null | cut -d= -f2) 小时"
+ui_print "  默认模式：单源严格绑定；可在 WebUI 打开「hosts 优选模式（实验性）」"
 ui_print ""
-ui_print "  WebUI：管理器模块列表中点「打开」可查看挂载状态与日志"
+ui_print "  WebUI：管理器模块列表中点「打开」可查看挂载状态、源管理与日志"
 ui_print "  可在管理器「操作」中手动立即更新"
 ui_print "  免重启生效：见 README 说明"
 ui_print ""

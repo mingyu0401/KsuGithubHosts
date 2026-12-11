@@ -88,15 +88,16 @@ fi
 
 # ---- 5. 中继状态 ----
 # 必须读运行中进程的真实参数，不能只信配置文件。
-# 进程可能带着过期参数在服务（配置改了但没重启成功），
-# 那样 WebUI 显示的「非优选已开启」就是假的。
+# 进程可能带着过期参数在服务（绑定表换了但没重启成功），
+# 那样 WebUI 显示的状态就是假的。
 if relay_alive; then
   relay_state="running"
   relay_pid="$(relay_pids | head -n 1)"
   _cmd="$(relay_cmdline "$relay_pid")"
   case "$_cmd" in
-    *-pinned*) relay_live_mode="nonoptimal" ;;
-    *) relay_live_mode="optimal" ;;
+    *"-pinned $RELAY_PINNED_IPS"*) relay_live_mode="pinned" ;;
+    *-pinned*) relay_live_mode="stale" ;;
+    *) relay_live_mode="unbound" ;;
   esac
 else
   relay_state="stopped"
@@ -108,29 +109,34 @@ allow_n=0
 [ -f "$RELAY_ALLOWLIST" ] && allow_n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_ALLOWLIST" 2>/dev/null)"
 domain_n=0
 [ -f "$RELAY_DOMAINS" ] && domain_n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_DOMAINS" 2>/dev/null)"
-seed_n=0
-[ -f "$RELAY_SEED_IPS" ] && seed_n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_SEED_IPS" 2>/dev/null)"
-seed_on="$(conf_get RELAY_SEED_ENABLE 1)"
 pinned_n=0
 [ -f "$RELAY_PINNED_IPS" ] && pinned_n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null)"
-nonopt_on="$(conf_get RELAY_NONOPTIMAL 0)"
 deny_n=0
 [ -f "$RELAY_DENY_IPS" ] && deny_n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_DENY_IPS" 2>/dev/null)"
-src1_n=0
-[ -f "$GITHUB_HOSTS" ] && src1_n="$(grep -cE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+' "$GITHUB_HOSTS" 2>/dev/null)"
-src2_n=0
-[ -f "$GH520_HOSTS" ] && src2_n="$(grep -cE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+' "$GH520_HOSTS" 2>/dev/null)"
-src2_name="$(cat "$STATE_DIR/last_source_520" 2>/dev/null)"
-src1_on="$(conf_get SOURCE1_ENABLE 1)"
-src2_on="$(conf_get SOURCE2_ENABLE 1)"
 
-# ---- 6. 更新信息 ----
+# 绑定表里的域名数（去重）与候选表条数
+pinned_domains=0
+[ -f "$RELAY_PINNED_IPS" ] && pinned_domains="$(grep -vE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | awk '{print $1}' | sort -u | wc -l | tr -d ' ')"
+[ -z "$pinned_domains" ] && pinned_domains=0
+cand_n=0
+[ -f "$RELAY_CANDIDATES" ] && cand_n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_CANDIDATES" 2>/dev/null)"
+[ -z "$cand_n" ] && cand_n=0
+
+# ---- 6. 优选信息 ----
+opt_on="$(conf_get HOSTS_OPTIMIZE 0)"
+opt_last="从未"
+[ -f "$OPTIMIZE_STAMP" ] && opt_last="$(cat "$OPTIMIZE_STAMP" 2>/dev/null)"
+opt_result=""
+[ -f "$OPTIMIZE_RESULT" ] && opt_result="$(cat "$OPTIMIZE_RESULT" 2>/dev/null)"
+
+# ---- 7. 更新信息 ----
 last_update="$(last_update_text)"
 last_source="$(last_source_text)"
 upd_enable="$(conf_get UPDATE_ENABLE 1)"
-upd_time="$(conf_get UPDATE_TIME 04:30)"
+upd_hours="$(conf_get UPDATE_INTERVAL_HOURS 2)"
+upd_ago="$(hours_since_update)"
 
-# ---- 7. 版本 ----
+# ---- 8. 版本 ----
 mod_version="$(grep '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)"
 
 # ---- 输出 JSON ----
@@ -168,24 +174,22 @@ cat <<EOF
     "listening": $(num "$relay_listen"),
     "allowlist": $(num "$allow_n"),
     "domains": $(num "$domain_n"),
-    "seeds": $(num "$seed_n"),
-    "seedEnabled": $(num "$seed_on"),
-    "nonOptimal": $(num "$nonopt_on"),
     "pinned": $(num "$pinned_n"),
+    "pinnedDomains": $(num "$pinned_domains"),
     "deny": $(num "$deny_n")
   },
-  "sources": {
-    "src1": $(num "$src1_n"),
-    "src2": $(num "$src2_n"),
-    "src1Enabled": $(num "$src1_on"),
-    "src2Enabled": $(num "$src2_on"),
-    "src2Name": "$(esc "$src2_name")"
+  "optimize": {
+    "enabled": $(num "$opt_on"),
+    "last": "$(esc "$opt_last")",
+    "result": "$(esc "$opt_result")",
+    "candidates": $(num "$cand_n")
   },
   "update": {
     "last": "$(esc "$last_update")",
     "source": "$(esc "$last_source")",
     "enabled": $(num "$upd_enable"),
-    "time": "$(esc "$upd_time")"
+    "intervalHours": $(num "$upd_hours"),
+    "hoursAgo": $(num "$upd_ago")
   }
 }
 EOF

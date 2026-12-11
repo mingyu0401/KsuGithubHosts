@@ -30,6 +30,18 @@ done
 # ---- 中继必须先于 hosts 生效 ----
 # hosts 把域名指向 127.0.0.1，若中继未起，所有请求都会连接失败。
 if [ "$(conf_get RELAY_ENABLE 1)" = "1" ]; then
+  # 中继只认绑定表，缺表会直接拒绝启动。
+  # 首次安装或绑定表被清掉时，先用本地已有的源文件重建；仍然没有就拉一次源。
+  if [ ! -s "$RELAY_PINNED_IPS" ]; then
+    log "service：绑定表缺失，尝试用本地源文件重建"
+    enforce_source_selection >/dev/null 2>&1
+    refresh_pinned_table >/dev/null 2>&1
+  fi
+  if [ ! -s "$RELAY_PINNED_IPS" ]; then
+    log "service：本地源文件也不可用，执行一次更新"
+    sh "$MODDIR/lib/update.sh" >/dev/null 2>&1
+  fi
+
   if start_relay; then
     if relay_selftest api.github.com; then
       log "service：中继自检通过（api.github.com 经 127.0.0.1 可达）"

@@ -32,15 +32,19 @@ export MODDIR
 
 GH_DIR="$MODDIR"
 CONF_FILE="$GH_DIR/conf/config.prop"
+SOURCES_FILE="$GH_DIR/conf/sources.prop"
 HOSTS_DIR="$GH_DIR/hosts"
 STATE_DIR="$GH_DIR/state"
 LOG_DIR="$GH_DIR/logs"
 
-GITHUB_HOSTS="$HOSTS_DIR/github_hosts.txt"      # 上游下载的原始规则（ineo6/hosts）
-GH520_HOSTS="$HOSTS_DIR/github520_hosts.txt"    # 第二源：521xueweihan/GitHub520
-RELAY_SEED_IPS="$HOSTS_DIR/relay_seed_ips.txt"  # 中继静态候选 IP（域名 IP 映射）
+# 旧版固定文件名（仅用于升级迁移，见 lib/sources.sh 的 migrate_legacy_sources）
+GITHUB_HOSTS="$HOSTS_DIR/github_hosts.txt"      # 源一 ineo6/hosts 的旧文件名
+GH520_HOSTS="$HOSTS_DIR/github520_hosts.txt"    # 源二 GitHub520 的旧文件名
+
+RELAY_CANDIDATES="$HOSTS_DIR/relay_candidates.txt"    # 优选引擎输入（域名 IP）
+RELAY_SEED_IPS="$HOSTS_DIR/relay_seed_ips.txt"  # 中继静态候选 IP（已废弃，仅保留文件）
 RELAY_DENY_IPS="$HOSTS_DIR/relay_deny_ips.txt"  # 中继拒绝列表（永不作为上游）
-RELAY_PINNED_IPS="$HOSTS_DIR/relay_pinned_ips.txt"  # 非优选模式：域名 -> IP 严格绑定
+RELAY_PINNED_IPS="$HOSTS_DIR/relay_pinned_ips.txt"  # 域名 -> IP 严格绑定（中继唯一上游来源）
 CUSTOM_HOSTS="$HOSTS_DIR/custom_hosts.txt"      # 用户自定义附加规则
 RELAY_DOMAINS="$HOSTS_DIR/relay_domains.txt"    # 中继模式域名清单
 SYSTEM_BAK="$HOSTS_DIR/system_hosts.bak"        # 系统原始 hosts 备份
@@ -50,6 +54,8 @@ STAMP_FILE="$STATE_DIR/last_update"
 SOURCE_FILE="$STATE_DIR/last_source"
 PID_FILE="$STATE_DIR/daemon.pid"
 LOG_FILE="$LOG_DIR/update.log"
+OPTIMIZE_STAMP="$STATE_DIR/last_optimize"
+OPTIMIZE_RESULT="$STATE_DIR/optimize_result"
 
 SYS_HOSTS="/system/etc/hosts"
 
@@ -57,6 +63,9 @@ mkdir -p "$HOSTS_DIR" "$STATE_DIR" "$LOG_DIR" 2>/dev/null
 
 # 中继管理函数（依赖上面的 conf_get / log / BB / CURL_BIN）
 . "$GH_DIR/lib/relay.sh" 2>/dev/null
+
+# 源注册表、源选择、绑定表生成
+. "$GH_DIR/lib/sources.sh" 2>/dev/null
 
 # 与其他 hosts 模块共存（依赖上面的变量与函数）
 . "$GH_DIR/lib/coexist.sh" 2>/dev/null
@@ -104,6 +113,23 @@ conf_get() {
   fi
   [ -z "$_val" ] && _val="$_def"
   echo "$_val"
+}
+
+# ---- 配置写入 ----
+# 键已存在则原地替换，否则追加到文件末尾。
+# 注意：值里不能含 | （sed 分隔符）；源 ID 与开关值都满足这个约束。
+conf_set() {
+  _k="$1"
+  _v="$2"
+  [ -f "$CONF_FILE" ] || : > "$CONF_FILE" 2>/dev/null
+  if grep -qE "^[[:space:]]*${_k}=" "$CONF_FILE" 2>/dev/null; then
+    sed -i "s|^[[:space:]]*${_k}=.*|${_k}=${_v}|" "$CONF_FILE" 2>/dev/null
+  else
+    printf '%s=%s\n' "$_k" "$_v" >> "$CONF_FILE" 2>/dev/null
+  fi
+  chown 0:0 "$CONF_FILE" 2>/dev/null
+  chmod 0644 "$CONF_FILE" 2>/dev/null
+  [ "$(conf_get "$_k" "$_v")" = "$_v" ]
 }
 
 # ---- 系统 hosts 路径探测 ----
@@ -164,6 +190,8 @@ backup_system_hosts() {
 }
 
 # ---- 构造合并后的 hosts ----
+# 中继模式：域名指向 127.0.0.1，真实 IP 由绑定表提供（见 lib/sources.sh）。
+# 直连模式（RELAY_ENABLE=0）：直接写「IP 域名」，不经过中继。
 build_merged() {
   _out="$MERGED_HOSTS"
   _tmp="$_out.tmp"
@@ -173,7 +201,7 @@ build_merged() {
   # 中继模式下的域名清单（每行一个域名）
   _rd=""
   if [ "$_relay_on" = "1" ]; then
-    _rd="$(grep -vE '^[[:space:]]*(#|$)' "$RELAY_DOMAINS" 2>/dev/null | awk '{print $NF}')"
+    _rd="$(grep -vE '^[[:space:]]*(#|$)' "$RELAY_DOMAINS" 2>/dev/null | awk '{print $NF}' | sed 's/[[:space:]]*$//' | sort -u)"
   fi
 
   {
@@ -181,6 +209,8 @@ build_merged() {
     echo "#  由模块 $MODID 生成，请勿直接编辑"
     echo "#  覆盖方式：mount --bind（不修改系统分区）"
     echo "#  生成时间：$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
+    echo "#  模式：$([ "$_relay_on" = "1" ] && echo "中继（域名 -> 127.0.0.1）" || echo "直连（域名 -> 真实 IP）")"
+    echo "#  来源：$(selected_sources 2>/dev/null | tr '\n' ' ')"
     echo "# ================================================"
     echo ""
     echo "# ---- 系统原始 hosts ----"
@@ -192,50 +222,41 @@ build_merged() {
     fi
     echo ""
 
-    # 中继模式：把域名指向 127.0.0.1，真实 IP 由本地中继用 DoH 实时解析。
-    # 好处：不受上游 IP 失效影响，也不受浏览器自带 DoH 绕过 hosts 的影响
-    # （浏览器解析到 127.0.0.1 后连接落到本地中继，中继按 SNI 重新解析）。
     if [ -n "$_rd" ]; then
-      echo "# ---- 中继模式域名（指向本地中继，真实 IP 由 DoH 解析）----"
+      echo "# ---- 中继模式域名（指向本地中继，真实 IP 由绑定表提供）----"
       echo "$_rd" | while read -r _d; do
         [ -n "$_d" ] && printf '127.0.0.1\t%s\n' "$_d"
       done
       echo ""
+    else
+      echo "# ---- 直连模式规则（源 hosts 原样映射）----"
+      emit_source_mappings 2>/dev/null | awk '{ print $2, $1 }'
+      echo ""
     fi
 
     # 自定义规则
+    # 中继模式下必须剔除与中继域名同名的记录：同一域名若同时有 127.0.0.1
+    # 和真实 IP 两个地址，浏览器会在两者间轮询，选中真实 IP 时就可能连到
+    # 不服务该域名的节点（实测复现「Fastly error: unknown domain」）。
     if [ "$(conf_get CUSTOM_HOSTS_ENABLE 1)" = "1" ] && [ -f "$CUSTOM_HOSTS" ]; then
-      _custom="$(grep -vE '^[[:space:]]*(#|$)' "$CUSTOM_HOSTS" 2>/dev/null)"
+      _custom=""
+      if [ -n "$_rd" ]; then
+        echo "$_rd" > "$STATE_DIR/.relay_names"
+        _custom="$(awk '
+          NR == FNR { relay[$1] = 1; next }
+          /^[[:space:]]*(#|$)/ { print; next }
+          { keep = 1; for (i = 2; i <= NF; i++) if ($i in relay) keep = 0; if (keep) print }
+        ' "$STATE_DIR/.relay_names" "$CUSTOM_HOSTS" 2>/dev/null)"
+        rm -f "$STATE_DIR/.relay_names"
+      else
+        _custom="$(grep -vE '^[[:space:]]*(#|$)' "$CUSTOM_HOSTS" 2>/dev/null)"
+      fi
       if [ -n "$_custom" ]; then
         echo "# ---- 自定义规则 ----"
         echo "$_custom"
         echo ""
       fi
     fi
-
-    echo "# ---- GitHub 加速规则（来源 ineo6/hosts）----"
-    if [ -f "$GITHUB_HOSTS" ]; then
-      if [ -n "$_rd" ]; then
-        # 关键：中继模式下必须剔除上游的同名域名记录。
-        # 否则同一域名会同时解析出 127.0.0.1 和上游真实 IP 两个地址，
-        # 浏览器在两者间轮询——选中继时正常，选上游 IP 时就会连到
-        # 不匹配该域名的服务器，出现
-        # 「Fastly error: unknown domain」（实测复现：
-        # github.com 连到 185.199.110.133，该 IP 属于 raw.githubusercontent.com）。
-        echo "$_rd" > "$STATE_DIR/.relay_names"
-        awk '
-          NR == FNR { relay[$1] = 1; next }
-          /^[[:space:]]*(#|$)/ { print; next }
-          { if ($2 in relay) next; print }
-        ' "$STATE_DIR/.relay_names" "$GITHUB_HOSTS"
-        rm -f "$STATE_DIR/.relay_names"
-      else
-        cat "$GITHUB_HOSTS"
-      fi
-    else
-      log "警告：未找到 $GITHUB_HOSTS"
-    fi
-    echo ""
   } > "$_tmp" 2>/dev/null
 
   [ -s "$_tmp" ] || { rm -f "$_tmp"; log "合并失败：临时文件为空"; return 1; }
@@ -442,14 +463,17 @@ umount_hosts() {
 # ---- 校验下载内容 ----
 # 用法：validate_hosts <文件> [起始标记]
 # 不同源的包裹标记不同（ineo6 用 "GitHub Host Start"，GitHub520 用
-# "GitHub520 Host Start"），故标记可传入；默认按 ineo6 的格式校验。
+# "GitHub520 Host Start"），故标记可传入；自定义源没有标记时传 "-"
+# 表示只校验「不是 HTML 页面」与「有效记录数达标」。
 validate_hosts() {
   _f="$1"
   _marker="${2:-GitHub Host Start}"
   [ -s "$_f" ] || { echo "文件为空"; return 1; }
-  grep -q "$_marker" "$_f" 2>/dev/null || { echo "缺少 $_marker 标记"; return 1; }
-  grep -q "Host End" "$_f" 2>/dev/null || { echo "缺少 Host End 标记"; return 1; }
-  grep -qE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+github\.com' "$_f" 2>/dev/null || { echo "缺少 github.com 记录"; return 1; }
+  if [ "$_marker" != "-" ]; then
+    grep -q "$_marker" "$_f" 2>/dev/null || { echo "缺少 $_marker 标记"; return 1; }
+    grep -q "Host End" "$_f" 2>/dev/null || { echo "缺少 Host End 标记"; return 1; }
+    grep -qE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+github\.com' "$_f" 2>/dev/null || { echo "缺少 github.com 记录"; return 1; }
+  fi
   # 拒绝 HTML 页面
   grep -qiE '<[[:space:]]*html|<!DOCTYPE' "$_f" 2>/dev/null && { echo "内容疑似 HTML 页面"; return 1; }
   _n="$(grep -cE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+' "$_f" 2>/dev/null | tr -d ' ')"
@@ -496,34 +520,27 @@ last_source_text() {
   [ -f "$SOURCE_FILE" ] && cat "$SOURCE_FILE" 2>/dev/null || echo "-"
 }
 
-# 距离上次更新是否超过 N 天
-is_stale_days() {
-  _days="$1"
-  [ "$_days" = "0" ] && return 1
+# 距离上次更新是否超过 N 小时
+# 用法：is_stale_hours <小时数>；0 表示不判定（永远不算过期）
+is_stale_hours() {
+  _hours="$1"
+  [ -z "$_hours" ] && _hours=2
+  [ "$_hours" = "0" ] && return 1
   [ -f "$STAMP_FILE" ] || return 0
   _last="$(date -d "$(cat "$STAMP_FILE" 2>/dev/null)" +%s 2>/dev/null)"
   [ -z "$_last" ] && return 0
   _now="$(date +%s 2>/dev/null)"
   [ -z "$_now" ] && return 1
-  _diff=$(( (_now - _last) / 86400 ))
-  [ "$_diff" -ge "$_days" ] 2>/dev/null
+  _diff=$(( (_now - _last) / 3600 ))
+  [ "$_diff" -ge "$_hours" ] 2>/dev/null
 }
 
-# 今天是否已更新
-updated_today() {
-  [ -f "$STAMP_FILE" ] || return 1
-  _d="$(date '+%Y-%m-%d' 2>/dev/null)"
-  grep -q "^$_d" "$STAMP_FILE" 2>/dev/null
-}
-
-# 是否已过今天的设定时间
-past_update_time() {
-  _cfg="$(conf_get UPDATE_TIME 04:30)"
-  _now="$(date '+%H:%M' 2>/dev/null)"
-  [ -z "$_now" ] && return 1
-  # 统一去掉冒号做数值比较
-  _a="$(echo "$_now" | tr -d ':')"
-  _b="$(echo "$_cfg" | tr -d ':')"
-  [ -z "$_b" ] && _b="0430"
-  [ "$_a" -ge "$_b" ] 2>/dev/null
+# 距离上次更新过去了多少小时（用于 WebUI 展示）
+hours_since_update() {
+  [ -f "$STAMP_FILE" ] || { echo -1; return 0; }
+  _last="$(date -d "$(cat "$STAMP_FILE" 2>/dev/null)" +%s 2>/dev/null)"
+  [ -z "$_last" ] && { echo -1; return 0; }
+  _now="$(date +%s 2>/dev/null)"
+  [ -z "$_now" ] && { echo -1; return 0; }
+  echo $(( (_now - _last) / 3600 ))
 }

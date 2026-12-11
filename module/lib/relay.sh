@@ -13,16 +13,17 @@
 #  不读 /system/etc/hosts」这个问题 —— 只要连接落到 127.0.0.1，
 #  由谁发起并不重要。
 #
-#  两种模式：
-#    优选模式   DoH + UDP 解析 → 并发探测候选 → 选最快且有 TLS 响应的
-#    非优选模式 域名 → IP 严格绑定，不解析、不探测，按顺序直连
+#  上游 IP 只有一个来源：hosts/relay_pinned_ips.txt（域名 -> IP 绑定表）。
+#  这份表由 lib/sources.sh 生成，两种模式下内容不同：
+#    默认模式            选中源的 hosts 原样映射，严格绑定，不测速
+#    hosts 优选模式      多个源的候选实测后按速度排序（实验性）
+#  中继自身不做 DoH 解析、不做并发探测 —— 选路全部在生成绑定表时完成。
 # ============================================================
 
 RELAY_BIN="$GH_DIR/bin/access_relay"
 RELAY_PID="$STATE_DIR/relay.pid"
 RELAY_LOG="$LOG_DIR/relay.log"
 RELAY_ALLOWLIST="$HOSTS_DIR/relay_allowlist.txt"
-RELAY_SEED_IPS="$HOSTS_DIR/relay_seed_ips.txt"
 RELAY_DENY_IPS="$HOSTS_DIR/relay_deny_ips.txt"
 RELAY_PINNED_IPS="$HOSTS_DIR/relay_pinned_ips.txt"
 
@@ -73,11 +74,13 @@ relay_cmdline() {
   tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null
 }
 
-# ---- 运行中的实例是否符合当前配置的模式 ----
-# 开关切换、每日更新后，配置可能已经变了但旧进程还在用过期参数服务。
-# 这类「配置与实际不符」必须能被发现，否则用户看到的 WebUI 状态是假的。
+# ---- 运行中的实例是否带上了绑定表 ----
+# 开关切换、源变更、优选重跑之后，配置可能已经变了但旧进程还在用过期参数服务。
+# 这类「配置与实际不符」必须能被发现，否则 WebUI 显示的状态是假的。
+#
+# 现在中继只有一个上游来源（-pinned），所以判据很简单：
+# 运行中的实例必须带 -pinned，且指向的必须就是当前的绑定表路径。
 relay_args_match() {
-  _want_nonopt="$(conf_get RELAY_NONOPTIMAL 0)"
   for _p in $(relay_pids); do
     _cmd="$(relay_cmdline "$_p")"
     case "$_cmd" in
@@ -85,16 +88,9 @@ relay_args_match() {
       *) continue ;;
     esac
     case "$_cmd" in
-      *-pinned*) _has_pinned=1 ;;
-      *) _has_pinned=0 ;;
+      *"-pinned $RELAY_PINNED_IPS"*) return 0 ;;
+      *) return 1 ;;
     esac
-    if [ "$_want_nonopt" = "1" ] && [ "$_has_pinned" = "0" ]; then
-      return 1
-    fi
-    if [ "$_want_nonopt" != "1" ] && [ "$_has_pinned" = "1" ]; then
-      return 1
-    fi
-    return 0
   done
   return 1
 }
@@ -182,35 +178,23 @@ start_relay() {
     log "RELAY_ALLOWLIST_ENABLE=0，中继将转发所有域名（等同开放代理）"
   fi
 
-  # 静态候选 IP：DoH/UDP 全部失败时的兜底。
-  # 文件缺失不算错误 —— 静态池是可选增强，绝不能因它不存在而让中继起不来
-  # （那会导致 hosts 已指向 127.0.0.1 但无人转发，GitHub 全部不可达）。
-  if [ "$(conf_get RELAY_SEED_ENABLE 1)" = "1" ] && [ -s "$RELAY_SEED_IPS" ]; then
-    _args="$_args -seed $RELAY_SEED_IPS"
-  fi
-
   # 拒绝列表：Fastly 边缘在 TLS 层无法分辨「不服务该域」，只能静态排除。
   # 文件缺失不算错误 —— 它是安全网，不是启动的必要条件。
   if [ "$(conf_get RELAY_DENY_ENABLE 1)" = "1" ] && [ -s "$RELAY_DENY_IPS" ]; then
     _args="$_args -deny $RELAY_DENY_IPS"
   fi
 
-  # 非优选模式：域名 -> IP 严格绑定，中继不解析、不探测、不选优。
-  # 仍然监听 127.0.0.1:80/443 —— 本地转发能力保留，只是上游固定为绑定的 IP。
-  #
-  # 显式选了非优选却生成不出绑定表时必须中止：静默退回优选模式会违背
-  # 用户的选择，等于「关了开关却还在优选」。
-  _nonopt=0
-  if [ "$(conf_get RELAY_NONOPTIMAL 0)" = "1" ]; then
-    if [ -s "$RELAY_PINNED_IPS" ]; then
-      _args="$_args -pinned $RELAY_PINNED_IPS"
-      _nonopt=1
-      log "中继以非优选模式启动：域名与 IP 严格绑定，不做选优探测"
-    else
-      log "中继启动中止：非优选模式缺少 $RELAY_PINNED_IPS（拒绝退回优选模式）"
-      return 1
-    fi
+  # 绑定表：中继唯一的上游来源。缺失必须中止启动 ——
+  # 静默退回「DoH 解析 + 并发探测」会违背「域名与 IP 严格绑定」的设计，
+  # 而且那正是 Fastly unknown domain 故障的来源。
+  if [ ! -s "$RELAY_PINNED_IPS" ]; then
+    log "中继启动中止：缺少绑定表 $RELAY_PINNED_IPS（先执行更新或切换源以生成）"
+    return 1
   fi
+  _args="$_args -pinned $RELAY_PINNED_IPS"
+  _pin_n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | tr -d ' ')"
+  [ -z "$_pin_n" ] && _pin_n=0
+  log "中继以绑定模式启动：$_pin_n 条域名->IP 绑定，不做解析与探测"
 
   # 用 setsid 脱离当前会话，避免被调用方 shell 退出时连带终止
   if command -v setsid >/dev/null 2>&1; then
@@ -233,18 +217,16 @@ start_relay() {
     fi
     if relay_port_busy "$_https"; then
       echo "$_pid" > "$RELAY_PID" 2>/dev/null
-      # 最后一道校验：实际跑起来的参数必须真的带上了 -pinned。
-      if [ "$_nonopt" = "1" ]; then
-        case "$(relay_cmdline "$_pid")" in
-          *-pinned*) : ;;
-          *)
-            log "中继启动失败：非优选参数未生效"
-            kill "$_pid" 2>/dev/null
-            rm -f "$RELAY_PID" 2>/dev/null
-            return 1
-            ;;
-        esac
-      fi
+      # 最后一道校验：实际跑起来的参数必须真的带上了当前绑定表。
+      case "$(relay_cmdline "$_pid")" in
+        *"-pinned $RELAY_PINNED_IPS"*) : ;;
+        *)
+          log "中继启动失败：绑定表参数未生效"
+          kill "$_pid" 2>/dev/null
+          rm -f "$RELAY_PID" 2>/dev/null
+          return 1
+          ;;
+      esac
       log "中继已启动：PID $_pid，监听 $_http / $_https"
       return 0
     fi

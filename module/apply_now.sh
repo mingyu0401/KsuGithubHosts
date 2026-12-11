@@ -19,8 +19,19 @@ echo "=== GitHub Hosts 加速：免重启应用 ==="
 if [ "$(conf_get RELAY_ENABLE 1)" = "1" ]; then
   echo ""
   echo "[1/3] 启动本地中继 ..."
+  # 中继只认绑定表，缺表会拒绝启动。先用本地源文件重建，不够再拉一次源。
+  if [ ! -s "$RELAY_PINNED_IPS" ]; then
+    echo "      绑定表缺失，正在重建 ..."
+    enforce_source_selection >/dev/null 2>&1
+    refresh_pinned_table >/dev/null 2>&1
+  fi
+  if [ ! -s "$RELAY_PINNED_IPS" ]; then
+    echo "      本地源文件不可用，执行一次更新 ..."
+    sh "$MODDIR/lib/update.sh" >/dev/null 2>&1
+  fi
   if start_relay; then
     echo "      中继已启动，监听 $(conf_get RELAY_HTTP 127.0.0.1:80) / $(conf_get RELAY_HTTPS 127.0.0.1:443)"
+    echo "      绑定表 $(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | tr -d ' ') 条（$([ "$(conf_get HOSTS_OPTIMIZE 0)" = "1" ] && echo "优选模式" || echo "默认模式")）"
     if relay_selftest api.github.com; then
       echo "      自检通过：api.github.com 经中继可达"
     else
@@ -57,7 +68,7 @@ if mount_hosts; then
   done
   if [ "$(conf_get RELAY_ENABLE 1)" = "1" ]; then
     echo ""
-    echo "  （中继模式下解析到 127.0.0.1 属于正常，真实 IP 由中继按 SNI 动态解析）"
+    echo "  （中继模式下解析到 127.0.0.1 属于正常，真实 IP 由中继按绑定表转发）"
   fi
 else
   echo "[失败] 挂载失败，详见 $LOG_FILE"

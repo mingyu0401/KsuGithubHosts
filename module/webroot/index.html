@@ -155,6 +155,29 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
 .switch input:checked + .track { background: var(--ok-bg); border-color: transparent; }
 .switch input:checked + .track::before { transform: translateX(20px); background: var(--ok); }
 .switch input:disabled + .track { opacity: .5; cursor: default; }
+
+/* 源列表 */
+.src .pick { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--ok); cursor: pointer; }
+.src .pick:disabled { opacity: .5; cursor: default; }
+.src .del {
+  flex: none; border: 1px solid var(--border); background: var(--bg); color: var(--err);
+  border-radius: 7px; padding: 5px 10px; font-size: 12px; font-family: inherit; cursor: pointer;
+}
+.src .del:active { background: var(--surface-2); }
+.src .del:disabled { opacity: .5; cursor: default; }
+.src .tag {
+  display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  background: var(--surface-2); color: var(--text-3); margin-left: 6px; font-weight: 400;
+}
+
+/* 添加源表单 */
+.form { display: flex; flex-direction: column; gap: 8px; }
+.form input {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 9px 10px; font-size: 13px; font-family: inherit; width: 100%;
+}
+.form input::placeholder { color: var(--text-3); }
+.form .btn { flex: none; min-width: 0; }
 </style>
 </head>
 <body>
@@ -164,7 +187,7 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
   <h1>GitHub Hosts 加速</h1>
   <span class="ver" id="ver">—</span>
 </header>
-<div class="sub">hosts 指向本地中继 · DoH 动态选优 IP</div>
+<div class="sub">hosts 指向本地中继 · 按绑定表转发</div>
 
 <div class="tabs">
   <button class="tab on" data-p="status">状态</button>
@@ -217,57 +240,57 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
       <span class="k">进程</span><span class="v mono" id="r-pid">—</span>
       <span class="k">监听 443</span><span class="v" id="r-listen">—</span>
       <span class="k">白名单域名</span><span class="v" id="r-allow">—</span>
-      <span class="k">静态候选 IP</span><span class="v" id="r-seed">—</span>
+      <span class="k">绑定表</span><span class="v" id="r-pinned">—</span>
     </div>
   </div>
 
   <div class="card">
-    <div class="card-h"><span>选优模式</span></div>
+    <div class="card-h"><span>hosts 优选模式（实验性）</span></div>
     <div class="src">
       <div class="info">
-        <div class="name">非优选模式 <span class="v dim" id="r-pinned">—</span></div>
-        <div class="desc">开启后不做 DoH 解析与并发探测，域名只连各源 hosts 里绑定的 IP。中继仍监听本地转发，Edge 等自带 DoH 的浏览器照常走中继。</div>
+        <div class="name">开启优选</div>
+        <div class="desc">开启后可同时选多个源，模块会对每个域名对应的多个 IP 实测速度，挑出最快且确实服务该域名的一条，产出新的绑定表。关闭时只能选一个源，域名与 IP 按该源 hosts 严格绑定。</div>
       </div>
       <label class="switch">
-        <input type="checkbox" id="sw-nonopt">
+        <input type="checkbox" id="sw-opt">
         <span class="track"></span>
       </label>
     </div>
-    <div class="note" id="r-mode-note"></div>
+    <div class="rows" style="margin-top:10px">
+      <span class="k">上次优选</span><span class="v" id="o-last">—</span>
+      <span class="k">候选 / 绑定</span><span class="v" id="o-count">—</span>
+    </div>
+    <div class="note" id="o-note"></div>
   </div>
 
   <div class="card">
     <div class="card-h"><span>规则更新</span></div>
     <div class="rows">
       <span class="k">上次更新</span><span class="v" id="u-last">—</span>
-      <span class="k">定时</span><span class="v" id="u-time">—</span>
-      <span class="k">主来源</span><span class="v mono dim" id="u-src">—</span>
+      <span class="k">更新间隔</span><span class="v" id="u-time">—</span>
+      <span class="k">命中地址</span><span class="v mono dim" id="u-src">—</span>
     </div>
   </div>
 
   <div class="card">
-    <div class="card-h"><span>下载源</span></div>
-    <div class="src">
-      <div class="info">
-        <div class="name">源一 · ineo6/hosts <span class="v dim" id="u-src1">—</span></div>
-        <div class="desc">域名覆盖广。只提供加速域名清单，不提供静态候选 IP。</div>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="sw-src1">
-        <span class="track"></span>
-      </label>
+    <div class="card-h">
+      <span>hosts 源</span>
+      <span class="badge info" id="src-badge"><span class="dot"></span><span id="src-text">—</span></span>
     </div>
-    <div class="src">
-      <div class="info">
-        <div class="name">源二 · GitHub520 <span class="v dim" id="u-src2">—</span></div>
-        <div class="desc">IP 经可用性验证。提供中继静态候选 IP，DoH/UDP 全失败时的兜底。</div>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="sw-src2">
-        <span class="track"></span>
-      </label>
-    </div>
+    <div class="note" id="src-mode-note" style="margin-top:0;margin-bottom:6px"></div>
+    <div id="src-list"><div class="empty">加载中…</div></div>
     <div class="note" id="src-note"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-h"><span>添加自定义源</span></div>
+    <div class="form">
+      <input type="text" id="add-name" placeholder="名称，例如：我的镜像" maxlength="40" autocomplete="off">
+      <input type="text" id="add-url" placeholder="hosts 文件地址，多个用空格分隔" autocomplete="off">
+      <button class="btn" id="btn-add">添加并验证</button>
+    </div>
+    <div class="note">地址需以 http:// 或 https:// 开头，返回内容至少包含 20 条「IP 域名」记录。添加后会自动拉取一次，拉不到会撤销，不会留下空源。</div>
+    <div class="note" id="add-note"></div>
   </div>
 
   <div class="card">
@@ -308,6 +331,7 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
     <select id="m-which">
       <option value="update">更新 / 挂载日志</option>
       <option value="relay">中继运行日志</option>
+      <option value="optimize">优选引擎日志</option>
     </select>
     <label><input type="checkbox" id="m-tail" checked> 只看最近 200 行</label>
   </div>
@@ -488,96 +512,219 @@ function renderStatus(d) {
   setText("r-pid", r.pid ? "PID " + r.pid : "—");
   setText("r-listen", r.listening > 0 ? "已监听" : "未监听");
   setText("r-allow", Number(r.allowlist) + " / " + Number(r.domains) + " 个域名");
-  if (r.seedEnabled === 1) {
-    setText("r-seed", Number(r.seeds || 0) + " 条静态候选");
-  } else {
-    setText("r-seed", "已停用");
-  }
+  setText("r-pinned", Number(r.pinnedDomains || 0) + " 个域名 / " + Number(r.pinned || 0) + " 条绑定");
 
-  /* 选优模式 */
-  const nonOpt = r.nonOptimal === 1;
-  const swNon = $("sw-nonopt");
-  if (swNon) swNon.checked = nonOpt;
-  setText("r-pinned", nonOpt ? Number(r.pinned || 0) + " 条绑定" : "未启用");
-  const modeNote = $("r-mode-note");
-  if (modeNote) {
-    /* 配置与运行中实例不符时必须明确告警：进程可能带着过期参数在服务，
-       此时开关看似生效、实际没有。 */
+  /* hosts 优选模式（实验性） */
+  const o = d.optimize || {};
+  const optOn = o.enabled === 1;
+  const swOpt = $("sw-opt");
+  if (swOpt) swOpt.checked = optOn;
+  setText("o-last", o.last || "从未");
+  setText("o-count", Number(o.candidates || 0) + " 条候选 / " + Number(r.pinned || 0) + " 条绑定");
+
+  const oNote = $("o-note");
+  if (oNote) {
+    /* 运行中的实例必须真的指向当前绑定表。
+       进程可能带着过期参数在服务，此时开关看似生效、实际没有。 */
     const live = r.liveMode || "none";
-    const mismatch =
-      (live === "optimal" && nonOpt) || (live === "nonoptimal" && !nonOpt);
-    modeNote.classList.toggle("warn", mismatch);
+    let warn = false, text = "";
     if (live === "none") {
-      modeNote.textContent = "中继未在运行 —— hosts 指向的 127.0.0.1 无人转发，GitHub 将不可达。";
-    } else if (mismatch) {
-      modeNote.textContent =
-        "配置与运行中的中继不一致：配置为" +
-        (nonOpt ? "非优选" : "优选") +
-        "，实际运行的是" +
-        (live === "nonoptimal" ? "非优选" : "优选") +
-        "模式。切换开关或等待守护进程自愈即可修正。";
+      warn = true;
+      text = "中继未在运行 —— hosts 指向的 127.0.0.1 无人转发，GitHub 将不可达。";
+    } else if (live === "stale") {
+      warn = true;
+      text = "运行中的中继指向的不是当前绑定表，可能仍在用旧 IP。点「立即更新」或等守护进程自愈即可修正。";
+    } else if (live === "unbound") {
+      warn = true;
+      text = "运行中的中继没有绑定表，已退回实时解析模式 —— 可能出现 Fastly unknown domain。";
+    } else if (optOn) {
+      text = "已开启：优选会在开机后、源自动更新后、手动更新后、以及打开本开关后各跑一次。"
+        + (o.result ? " 上次结果：" + o.result : "");
     } else {
-      modeNote.textContent = nonOpt
-        ? "当前：非优选模式 —— 域名与 IP 严格绑定，不解析不探测。IP 失效时只能等下一次更新。"
-        : "当前：优选模式 —— DoH 实时解析并并发探测选最快，IP 失效可自动换节点。";
+      text = "当前为默认模式：域名与 IP 按所选源的 hosts 严格绑定，不解析、不探测。IP 失效时只能等下一次更新。";
     }
+    oNote.classList.toggle("warn", warn);
+    oNote.textContent = text;
   }
 
   /* 更新 */
-  const u = d.update;
-  setText("u-last", u.last || "从未更新");
-  setText("u-time", u.enabled === 1 ? "每天 " + u.time : "已停用");
+  const u = d.update || {};
+  const ago = Number(u.hoursAgo);
+  setText("u-last", (u.last || "从未更新") + (ago >= 0 ? "（" + ago + " 小时前）" : ""));
+  setText("u-time", u.enabled === 1 ? "每 " + Number(u.intervalHours || 2) + " 小时" : "已停用");
   setText("u-src", u.source || "—");
-  const s = d.sources;
-  if (s) {
-    setText("u-src1", Number(s.src1 || 0) + " 条");
-    setText("u-src2", Number(s.src2 || 0) + " 条");
-    const sw1 = $("sw-src1"), sw2 = $("sw-src2");
-    if (sw1) sw1.checked = s.src1Enabled === 1;
-    if (sw2) sw2.checked = s.src2Enabled === 1;
+}
+
+/* ---------- 源列表 ---------- */
+let lastSources = null;
+
+// 单引号包裹，交给 sh 执行。配合输入校验（拒绝 ' " ` $ |）使用。
+function shq(s) {
+  return "'" + String(s).replace(/'/g, "'\\''") + "'";
+}
+
+async function loadSources() {
+  const box = $("src-list");
+  try {
+    const r = await sh(WEB + "/sources.sh");
+    const txt = (r.stdout || "").trim();
+    const data = JSON.parse(txt.slice(txt.indexOf("{")));
+    lastSources = data;
+    renderSources(data);
+  } catch (e) {
+    box.innerHTML = '<div class="empty">读取失败：' + escapeHtml(String(e.message || e)) + "</div>";
   }
 }
 
-/* ---------- 源开关 ---------- */
-// 切换后要重新生成域名清单与静态候选并重启中继，耗时几秒，
-// 期间禁用两个开关，避免并发切换把配置写乱。
-async function toggleSource(which, on) {
-  const sw1 = $("sw-src1"), sw2 = $("sw-src2");
+function renderSources(d) {
+  const box = $("src-list");
+  const opt = d.optimize === 1;
+  const list = d.list || [];
+
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">源注册表为空，请在下方添加一个源</div>';
+    setBadge("src-badge", "src-text", "err", "无源");
+    return;
+  }
+
+  setBadge("src-badge", "src-text", opt ? "info" : "ok", opt ? "多选" : "单选");
+  const modeNote = $("src-mode-note");
+  if (modeNote) {
+    modeNote.textContent = opt
+      ? "优选模式：可同时勾选多个源，同一域名的多个 IP 会实测后选最快。"
+      : "默认模式：只能选一个源，域名与 IP 按该源 hosts 严格绑定。";
+  }
+
+  const type = opt ? "checkbox" : "radio";
+  box.innerHTML = list.map(s => {
+    const tag = s.kind === "custom" ? '<span class="tag">自定义</span>' : "";
+    const del = s.kind === "custom"
+      ? '<button class="del" data-del="' + escapeHtml(s.id) + '">删除</button>' : "";
+    return '<div class="src">' +
+      '<input class="pick" type="' + type + '" name="srcpick" data-id="' + escapeHtml(s.id) + '"' +
+        (s.selected === 1 ? " checked" : "") + ">" +
+      '<div class="info">' +
+        '<div class="name">' + escapeHtml(s.name) + tag +
+          ' <span class="v dim">' + Number(s.records || 0) + " 条</span></div>" +
+        '<div class="desc">' + escapeHtml(s.urls || "") + "</div>" +
+      "</div>" + del + "</div>";
+  }).join("");
+
+  box.querySelectorAll(".pick").forEach(el => {
+    el.addEventListener("change", onPickChanged);
+  });
+  box.querySelectorAll("[data-del]").forEach(el => {
+    el.addEventListener("click", () => delSource(el.dataset.del));
+  });
+}
+
+function setSourcesBusy(busy) {
+  document.querySelectorAll("#src-list .pick, #src-list .del").forEach(el => { el.disabled = busy; });
+  const sw = $("sw-opt"); if (sw) sw.disabled = busy;
+  const b = $("btn-add"); if (b) b.disabled = busy;
+}
+
+async function onPickChanged() {
+  const picks = Array.from(document.querySelectorAll("#src-list .pick"));
+  const opt = lastSources && lastSources.optimize === 1;
+  let ids = picks.filter(p => p.checked).map(p => p.dataset.id);
+
+  if (!opt) {
+    /* 默认模式硬约束：必须恰好一个源。
+       用户取消勾选时不能提交「零个源」，直接把勾拨回原来的那个。 */
+    if (ids.length !== 1) {
+      const keep = (lastSources && lastSources.active) || ids[0];
+      picks.forEach(p => { p.checked = (p.dataset.id === keep); });
+      ids = keep ? [keep] : [];
+    }
+  }
+  if (!ids.length) { await loadSources(); return; }
+
   const note = $("src-note");
-  if (sw1) sw1.disabled = true;
-  if (sw2) sw2.disabled = true;
-  note.textContent = "正在切换并重启中继…";
+  note.textContent = "正在应用并重启中继…";
+  setSourcesBusy(true);
   try {
-    const r = await sh(WEB + "/toggle_source.sh " + which + " " + (on ? 1 : 0));
+    const r = await sh(WEB + "/select_source.sh " + ids.map(shq).join(" "));
     const out = (r.stdout || "").trim();
     note.textContent = r.errno === 0 ? out : "切换失败：" + out;
   } catch (e) {
     note.textContent = "切换失败：" + String(e.message || e);
   }
-  if (sw1) sw1.disabled = false;
-  if (sw2) sw2.disabled = false;
+  setSourcesBusy(false);
   await loadStatus();
+  await loadSources();
 }
 
-/* ---------- 非优选模式开关 ---------- */
-// 切换要重建绑定表并重启中继，期间禁用开关。
-// 失败时必须把开关拨回原状，否则 UI 会显示一个实际未生效的状态。
-async function toggleNonOptimal(on) {
-  const sw = $("sw-nonopt");
-  const note = $("r-mode-note");
+async function toggleOptimize(on) {
+  const sw = $("sw-opt");
+  const note = $("o-note");
   if (sw) sw.disabled = true;
-  note.textContent = "正在切换并重启中继…";
+  note.textContent = on
+    ? "正在开启优选并实测各候选 IP，可能需要十几秒…"
+    : "正在回到默认模式…";
   try {
-    const r = await sh(WEB + "/toggle_nonoptimal.sh " + (on ? 1 : 0));
+    const r = await sh(WEB + "/toggle_optimize.sh " + (on ? 1 : 0));
     const out = (r.stdout || "").trim();
-    note.textContent = r.errno === 0 ? out : "切换失败：" + out;
-    if (r.errno !== 0 && sw) sw.checked = !on;
+    if (r.errno !== 0) {
+      note.textContent = "切换失败：" + out;
+      if (sw) sw.checked = !on;
+    } else {
+      note.textContent = out;
+    }
   } catch (e) {
     note.textContent = "切换失败：" + String(e.message || e);
     if (sw) sw.checked = !on;
   }
   if (sw) sw.disabled = false;
   await loadStatus();
+  await loadSources();
+}
+
+async function addSource() {
+  const name = $("add-name").value.trim();
+  const url = $("add-url").value.trim();
+  const note = $("add-note");
+
+  if (!name) { note.textContent = "请填写名称"; return; }
+  if (!url) { note.textContent = "请填写 hosts 文件地址"; return; }
+  if (!/^https?:\/\//i.test(url.split(/\s+/)[0])) {
+    note.textContent = "地址需以 http:// 或 https:// 开头";
+    return;
+  }
+  // 这些字符会破坏注册表的字段分隔或 shell 引用，直接拒绝
+  if (/[|'"`$]/.test(name) || /[|'"`$]/.test(url)) {
+    note.textContent = "名称或地址包含不支持的字符（| ' \" ` $）";
+    return;
+  }
+
+  note.textContent = "正在添加并验证…";
+  setSourcesBusy(true);
+  try {
+    const r = await sh(WEB + "/add_source.sh " + shq(name) + " " + shq(url));
+    const out = (r.stdout || "").trim();
+    note.textContent = out;
+    if (r.errno === 0) { $("add-name").value = ""; $("add-url").value = ""; }
+  } catch (e) {
+    note.textContent = "添加失败：" + String(e.message || e);
+  }
+  setSourcesBusy(false);
+  await loadSources();
+}
+
+async function delSource(id) {
+  const note = $("src-note");
+  note.textContent = "正在删除并重新生效…";
+  setSourcesBusy(true);
+  try {
+    const r = await sh(WEB + "/del_source.sh " + shq(id));
+    const out = (r.stdout || "").trim();
+    note.textContent = r.errno === 0 ? out : "删除失败：" + out;
+  } catch (e) {
+    note.textContent = "删除失败：" + String(e.message || e);
+  }
+  setSourcesBusy(false);
+  await loadStatus();
+  await loadSources();
 }
 
 /* ---------- 访问日志 ---------- */
@@ -647,6 +794,7 @@ async function runAction(label, script, noteId) {
     note.textContent = label + "失败：" + String(e.message || e);
   }
   await loadStatus();
+  await loadSources();
 }
 
 function escapeHtml(s) {
@@ -665,18 +813,23 @@ document.querySelectorAll(".tab").forEach(t => {
   });
 });
 
-$("btn-refresh").addEventListener("click", () => { $("act-note").textContent = ""; loadStatus(); });
+$("btn-refresh").addEventListener("click", () => {
+  $("act-note").textContent = "";
+  loadStatus();
+  loadSources();
+});
 $("btn-update").addEventListener("click", () => runAction("更新", MOD + "/action.sh", "act-note"));
 $("btn-remount").addEventListener("click", () => runAction("重新挂载", MOD + "/apply_now.sh", "act-note"));
 $("f-relay").addEventListener("change", () => { if (lastAccess) renderAccess(lastAccess); });
 $("f-limit").addEventListener("change", () => { if (lastAccess) renderAccess(lastAccess); });
 $("m-which").addEventListener("change", loadModule);
-$("sw-src1").addEventListener("change", e => toggleSource(1, e.target.checked));
-$("sw-src2").addEventListener("change", e => toggleSource(2, e.target.checked));
-$("sw-nonopt").addEventListener("change", e => toggleNonOptimal(e.target.checked));
 $("m-tail").addEventListener("change", loadModule);
+$("sw-opt").addEventListener("change", e => toggleOptimize(e.target.checked));
+$("btn-add").addEventListener("click", addSource);
+$("add-url").addEventListener("keydown", e => { if (e.key === "Enter") addSource(); });
 
 loadStatus();
+loadSources();
 </script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # ============================================================
-#  守护进程：每日定时更新 + 挂载自愈
+#  守护进程：定间隔更新 + 挂载自愈 + 开机优选
 #  不依赖 crond（Android 无系统级 crond），用轮询实现
 # ============================================================
 
@@ -26,10 +26,23 @@ log_rotate
 log "守护进程启动 (PID $$)"
 
 # ---- 启动时补更新 ----
-_days="$(conf_get BOOT_UPDATE_IF_OLDER_DAYS 1)"
-if is_stale_days "$_days"; then
-  log "距离上次更新已超过 $_days 天，执行补更新"
+_hours="$(conf_get UPDATE_INTERVAL_HOURS 2)"
+if [ "$(conf_get UPDATE_ENABLE 1)" = "1" ] && is_stale_hours "$_hours"; then
+  log "距离上次更新已超过 $_hours 小时，执行补更新"
   sh "$GH_DIR/lib/update.sh" >/dev/null 2>&1
+fi
+
+# ---- 开机后优选（触发点之一）----
+# 无论源有没有更新，开机后都要跑一次：网络环境可能已经变了
+# （换 Wi-Fi / 切蜂窝），上次的测速结果不再代表当前最快。
+if [ "$(conf_get HOSTS_OPTIMIZE 0)" = "1" ]; then
+  log "开机优选：重新实测各候选 IP"
+  if run_hosts_optimize; then
+    build_relay_allowlist >/dev/null 2>&1
+    start_relay >/dev/null 2>&1
+  else
+    log "开机优选未成功，保留原有绑定表"
+  fi
 fi
 
 # ---- 主循环 ----
@@ -131,10 +144,12 @@ while true; do
     fi
   fi
 
-  # 每日定时更新
+  # 定间隔更新：距上次成功更新超过 UPDATE_INTERVAL_HOURS 即更新一次。
+  # 不再用「每天固定时间」—— 固定时间在设备长期关机或时区变化时会漏更新。
   if [ "$(conf_get UPDATE_ENABLE 1)" = "1" ]; then
-    if ! updated_today && past_update_time; then
-      log "到达每日更新时间 $(conf_get UPDATE_TIME 04:30)，执行更新"
+    _hours="$(conf_get UPDATE_INTERVAL_HOURS 2)"
+    if is_stale_hours "$_hours"; then
+      log "距离上次更新已超过 $_hours 小时，执行更新"
       sh "$GH_DIR/lib/update.sh" >/dev/null 2>&1
     fi
   fi

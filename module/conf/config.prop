@@ -4,20 +4,36 @@
 # 是否启用 hosts 覆盖挂载（1=启用 0=停用，停用时只卸载挂载，不删除任何文件）
 MOUNT_ENABLE=1
 
-# 是否启用每日定时更新（1=启用 0=停用）
+# 是否启用自动更新（1=启用 0=停用）
 UPDATE_ENABLE=1
 
-# 每日固定更新时间，24 小时制 HH:MM
-UPDATE_TIME=04:30
+# 自动更新间隔（小时）。距上次成功更新超过该值即更新一次。
+# 开机后若已超过该间隔也会立即补一次。
+UPDATE_INTERVAL_HOURS=2
 
-# 开机/守护进程启动时，若距离上次成功更新超过该天数则立即补更新一次（0=不补）
-BOOT_UPDATE_IF_OLDER_DAYS=1
+# ---- hosts 优选模式（实验性）----
+#   0 = 默认模式：只能选【一个】源，域名 -> IP 按该源 hosts 原样严格绑定，
+#       中继不解析、不探测、不选优。
+#   1 = hosts 优选模式：对【多个】源里同一域名的多个 IP 实测速度，
+#       为每个域名挑出最快且确实服务该域名的一条，产出新的绑定表。
+#       优选会在以下时机执行：开机后、源自动更新后、手动更新后、打开本开关后。
+HOSTS_OPTIMIZE=0
 
-# ---- 下载源 ----
-# 源一：ineo6/hosts —— 域名覆盖广，主源
-SOURCE1_ENABLE=1
-# 源二：521xueweihan/GitHub520 —— IP 经可用性验证，主要给中继提供静态候选池
-SOURCE2_ENABLE=1
+# 默认模式下唯一生效的源（填 conf/sources.prop 里的 ID）
+ACTIVE_SOURCE=github520
+
+# 优选模式下选中的源（空格分隔，可多个）。
+# 不变量：默认模式下本项会被强制收敛为 ACTIVE_SOURCE 单个值，
+#         不会出现「关了优选却还选中两个源」。
+SELECTED_SOURCES=github520
+
+# 优选引擎参数
+#   OPTIMIZE_ROUNDS        每个候选测几轮 TCP 握手，取中位数
+#   OPTIMIZE_TIMEOUT       单次尝试超时（秒）
+#   OPTIMIZE_CONCURRENCY   同时测多少个候选
+OPTIMIZE_ROUNDS=3
+OPTIMIZE_TIMEOUT=5
+OPTIMIZE_CONCURRENCY=6
 
 # 单个下载源超时秒数
 SOURCE_TIMEOUT=25
@@ -58,11 +74,13 @@ COEXIST_UNLOCK_WAIT=300
 # 守护进程轮询间隔秒数（同时用于挂载自愈检查）
 DAEMON_INTERVAL=300
 
-# ---- 本地中继（解决自带 DoH 的浏览器绕过 hosts 的问题）----
+# ---- 本地中继 ----
 # 工作方式：hosts 把目标域名指向 127.0.0.1，本地中继在 127.0.0.1:80/443 监听，
-# 从 TLS SNI / HTTP Host 取出真实域名，用 DoH+UDP DNS 解析出真实 IP，
-# 并发探测多个候选 IP 选最快且有响应的那个，端到端转发（不装证书、不解密）。
-# 1 = 启用中继；0 = 停用（此时 hosts 规则应改回直接指向真实 IP）
+# 从 TLS SNI / HTTP Host 取出真实域名，按绑定表选上游 IP，端到端转发
+# （不装证书、不解密）。
+# 中继对所有使用 hosts 的应用一视同仁 —— 它解决的是「浏览器自带 DoH
+# 不读 /system/etc/hosts」这个问题，与具体是哪个浏览器无关。
+# 1 = 启用中继；0 = 停用（此时 hosts 直接写真实 IP）
 RELAY_ENABLE=1
 
 # 中继监听地址（一般无需修改）
@@ -73,36 +91,19 @@ RELAY_HTTPS=127.0.0.1:443
 RELAY_VERBOSE=1
 
 # 域名白名单：中继只转发 hosts/relay_domains.txt 中列出的域名，
-# 其余在 DNS 解析之前即拒绝，避免中继变成设备上的通用出网代理。
+# 其余在选路之前即拒绝，避免中继变成设备上的通用出网代理。
 # 白名单文件由模块自动生成，无需手改。
 #   1 = 启用白名单（推荐）
 #   0 = 停用，中继转发所有域名（等同开放代理，不建议）
 RELAY_ALLOWLIST_ENABLE=1
 
-# 静态候选 IP：中继模式下 hosts 里的真实 IP 全部被剔除（指向 127.0.0.1），
-# 真实 IP 靠中继自己用 DoH/UDP 解析。实测 DoH 与 UDP 会同时全部超时，
-# 此时没有静态池就会直接解析失败、请求挂死。
-# 静态池由 hosts/relay_seed_ips.txt 提供（模块自动生成，GitHub520 优先）。
-#   1 = 启用（推荐）
-#   0 = 停用，只用 DoH/UDP
-RELAY_SEED_ENABLE=1
-
 # 拒绝列表：hosts/relay_deny_ips.txt 里列出的地址永不作为上游。
 # 实测 Fastly 边缘用 CN=*.github.io 通配证书应答任何 SNI，SAN 含 github.com，
 # 因此 TLS 握手与证书校验都通过，直到 HTTP 层才返回 "Domain Not Found"。
 # TLS 层无从分辨，只能静态排除。
-#   1 = 启用（推荐）
+#   1 = 启用
 #   0 = 停用
 RELAY_DENY_ENABLE=1
-
-# ---- 非优选模式 ----
-# 启用后中继不做 DoH/UDP 解析、不做并发探测选优，
-# 域名只连 hosts/relay_pinned_ips.txt 里严格绑定的 IP（两个源原样映射）。
-# 中继仍然监听 127.0.0.1:80/443 —— 本地转发能力保留，
-# Edge 等自带 DoH 的浏览器解析到 127.0.0.1 后仍由中继转发。
-#   1 = 非优选模式（域名与 IP 严格绑定）
-#   0 = 优选模式（DoH 实时解析 + 并发探测选最快，容错更强）
-RELAY_NONOPTIMAL=0
 
 # 日志文件最大保留字节数（超出则清空重写）
 LOG_MAX_BYTES=524288
