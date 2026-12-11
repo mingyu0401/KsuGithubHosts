@@ -33,6 +33,7 @@ export MODDIR
 GH_DIR="$MODDIR"
 CONF_FILE="$GH_DIR/conf/config.prop"
 SOURCES_FILE="$GH_DIR/conf/sources.prop"
+EXTRA_DOMAINS_FILE="$GH_DIR/conf/extra_domains.prop"  # 内置补充域名（源里一般没有）
 HOSTS_DIR="$GH_DIR/hosts"
 STATE_DIR="$GH_DIR/state"
 LOG_DIR="$GH_DIR/logs"
@@ -45,6 +46,7 @@ RELAY_CANDIDATES="$HOSTS_DIR/relay_candidates.txt"    # 优选引擎输入（域
 RELAY_SEED_IPS="$HOSTS_DIR/relay_seed_ips.txt"  # 中继静态候选 IP（已废弃，仅保留文件）
 RELAY_DENY_IPS="$HOSTS_DIR/relay_deny_ips.txt"  # 中继拒绝列表（永不作为上游）
 RELAY_PINNED_IPS="$HOSTS_DIR/relay_pinned_ips.txt"  # 域名 -> IP 严格绑定（中继唯一上游来源）
+RELAY_VHOST="$HOSTS_DIR/relay_vhost.txt"        # 回环地址分组（域名 -> 127.0.0.x）
 CUSTOM_HOSTS="$HOSTS_DIR/custom_hosts.txt"      # 用户自定义附加规则
 RELAY_DOMAINS="$HOSTS_DIR/relay_domains.txt"    # 中继模式域名清单
 SYSTEM_BAK="$HOSTS_DIR/system_hosts.bak"        # 系统原始 hosts 备份
@@ -189,6 +191,43 @@ backup_system_hosts() {
   fi
 }
 
+# ---- 内置补充域名 ----
+# 输出「域名 IP」映射，一行一条。源列表普遍不收这些域名（例如 2025 年
+# GitHub 把 Release 产物迁到 release-assets.githubusercontent.com），
+# 缺了它们浏览器会绕过 hosts 直接解析，在投毒网络下会连到 Fastly 边缘
+# 并返回「unknown domain」。
+extra_domain_lines() {
+  [ -f "$EXTRA_DOMAINS_FILE" ] || return 0
+  grep -vE '^[[:space:]]*(#|$)' "$EXTRA_DOMAINS_FILE" 2>/dev/null |
+    awk -F'|' '
+      {
+        d = $1
+        gsub(/[[:space:]]/, "", d)
+        if (d == "") next
+        n = split($2, ips, " ")
+        for (i = 1; i <= n; i++) {
+          if (ips[i] ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print d, ips[i]
+        }
+      }
+    '
+}
+
+# 把补充域名追加到一张「域名 IP」表里，已被源覆盖的域名整条跳过
+# （源给了 IP 就以源为准，默认模式的严格绑定语义不变）。
+# 用法：append_extra_mappings <已有映射表> > <输出>
+append_extra_mappings() {
+  _ae_tgt="$1"
+  [ -f "$_ae_tgt" ] || return 0
+  extra_domain_lines > "$STATE_DIR/.extra_map" 2>/dev/null || return 0
+  [ -s "$STATE_DIR/.extra_map" ] || { rm -f "$STATE_DIR/.extra_map" 2>/dev/null; return 0; }
+  awk '
+    NR == FNR { have[$1] = 1; next }
+    ($1 in have) { next }
+    { print $1, $2; have[$1] = 1 }
+  ' "$_ae_tgt" "$STATE_DIR/.extra_map" 2>/dev/null
+  rm -f "$STATE_DIR/.extra_map" 2>/dev/null
+}
+
 # ---- 构造合并后的 hosts ----
 # 中继模式：域名指向 127.0.0.1，真实 IP 由绑定表提供（见 lib/sources.sh）。
 # 直连模式（RELAY_ENABLE=0）：直接写「IP 域名」，不经过中继。
@@ -209,7 +248,7 @@ build_merged() {
     echo "#  由模块 $MODID 生成，请勿直接编辑"
     echo "#  覆盖方式：mount --bind（不修改系统分区）"
     echo "#  生成时间：$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
-    echo "#  模式：$([ "$_relay_on" = "1" ] && echo "中继（域名 -> 127.0.0.1）" || echo "直连（域名 -> 真实 IP）")"
+    echo "#  模式：$([ "$_relay_on" = "1" ] && echo "中继（域名 -> 本地回环地址）" || echo "直连（域名 -> 真实 IP）")"
     echo "#  来源：$(selected_sources 2>/dev/null | tr '\n' ' ')"
     echo "# ================================================"
     echo ""
@@ -223,14 +262,41 @@ build_merged() {
     echo ""
 
     if [ -n "$_rd" ]; then
-      echo "# ---- 中继模式域名（指向本地中继，真实 IP 由绑定表提供）----"
-      echo "$_rd" | while read -r _d; do
-        [ -n "$_d" ] && printf '127.0.0.1\t%s\n' "$_d"
-      done
+      echo "# ---- 中继模式域名（指向本地回环地址，真实 IP 由绑定表提供）----"
+      # 回环地址分组（关键）：上游 IP 相同的域名共用一个 127.0.0.x，
+      # 上游 IP 不同的域名分配不同地址。
+      #
+      # 为什么必须分开：浏览器把「解析到同一个 IP 的不同域名」视为同一台
+      # 服务器，证书 SAN 重叠时会复用已有的 HTTP/2 连接（连接合并）。
+      # 实测 Fastly 边缘对任何 SNI 都返回 CN=*.github.io 的证书，SAN 里
+      # 连 github.com 都有 —— 于是 github.com 的请求可能被发到 github.io
+      # 的连接上，走到 Fastly 却报「Fastly error: unknown domain: github.com」。
+      # 每个上游 IP 组用不同回环地址，从根上让浏览器没有可复用的连接。
+      printf '%s\n' "$_rd" > "$STATE_DIR/.relay_hosts_tmp" 2>/dev/null
+      if [ -f "$RELAY_VHOST" ]; then
+        awk '
+          NR == FNR {
+            if ($1 ~ /^#/) next
+            for (i = 2; i <= NF; i++) vmap[$i] = $1
+            next
+          }
+          NF { printf "%s\t%s\n", (($1 in vmap) ? vmap[$1] : "127.0.0.1"), $1 }
+        ' "$RELAY_VHOST" "$STATE_DIR/.relay_hosts_tmp" 2>/dev/null
+      else
+        awk 'NF { printf "127.0.0.1\t%s\n", $1 }' "$STATE_DIR/.relay_hosts_tmp" 2>/dev/null
+      fi
+      rm -f "$STATE_DIR/.relay_hosts_tmp" 2>/dev/null
       echo ""
     else
       echo "# ---- 直连模式规则（源 hosts 原样映射）----"
-      emit_source_mappings 2>/dev/null | awk '{ print $2, $1 }'
+      # 补充域名同样写入；源已覆盖的域名不重复写 —— 同一域名写成两个地址
+      # 会让浏览器在两者间轮询，选中不服务该域名的那个就报 unknown domain。
+      _dm="$STATE_DIR/.direct_map"
+      emit_source_mappings > "$_dm" 2>/dev/null
+      append_extra_mappings "$_dm" > "$_dm.extra" 2>/dev/null
+      [ -s "$_dm.extra" ] && cat "$_dm.extra" >> "$_dm" 2>/dev/null
+      awk '!/^[[:space:]]*(#|$)/ && !seen[$1]++ { print $2, $1 }' "$_dm" 2>/dev/null
+      rm -f "$_dm" "$_dm.extra" 2>/dev/null
       echo ""
     fi
 
@@ -355,7 +421,13 @@ mount_hosts() {
       build_merged || return 1
     fi
   else
-    [ -f "$MERGED_HOSTS" ] || build_merged || return 1
+    # 每次都要重新生成，不能因为文件已存在就沿用。
+    # 域名清单、绑定表、回环地址分组都可能已经变了；沿用旧文件会出现
+    # 「中继按分组监听 127.0.0.x，hosts 却仍写 127.0.0.1」这种不一致，
+    # 新增的域名也不会出现在 hosts 里。
+    # 重建会换 inode，下面的 is_our_mount 随即判为「不是本模块挂载」，
+    # 自动走到重挂分支 —— 正是需要的效果。
+    build_merged || return 1
   fi
 
   if [ "$(conf_get MOUNT_ENABLE 1)" != "1" ]; then

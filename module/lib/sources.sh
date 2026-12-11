@@ -183,6 +183,10 @@ build_relay_candidates() {
     echo "# 来源：$(selected_sources | tr '\n' ' ')"
   } > "$_tmp" 2>/dev/null
   emit_source_mappings >> "$_tmp" 2>/dev/null
+  # 内置补充域名：源里没有的才追加（例如 Release 产物下载域名）
+  append_extra_mappings "$_tmp" > "$_tmp.extra" 2>/dev/null
+  [ -s "$_tmp.extra" ] && cat "$_tmp.extra" >> "$_tmp" 2>/dev/null
+  rm -f "$_tmp.extra" 2>/dev/null
 
   _n="$(grep -cvE '^[[:space:]]*(#|$)' "$_tmp" 2>/dev/null | tr -d ' ')"
   [ -z "$_n" ] && _n=0
@@ -219,6 +223,58 @@ build_relay_pinned_ips() {
   _n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | tr -d ' ')"
   [ -z "$_n" ] && _n=0
   log "严格绑定表已生成：$_n 条"
+  return 0
+}
+
+# 生成回环地址分组表：上游 IP 完全相同的域名共用同一个 127.0.0.x，
+# 上游 IP 不同的域名分配不同地址。
+#
+# 为什么必须分组：浏览器把「解析到同一个 IP 的不同域名」视为同一台服务器，
+# 证书 SAN 重叠时会复用已有的 HTTP/2 连接（connection coalescing）。
+# 实测 Fastly 边缘对任何 SNI 都返回 CN=*.github.io 的证书，且 SAN 里包含
+# github.com —— 所有域名都写在 127.0.0.1 时，github.com 的请求可能被发到
+# github.io / raw.githubusercontent.com 的连接上，走到 Fastly 后返回
+# 「Fastly error: unknown domain: github.com」。分组之后每个上游 IP 有自己的
+# 回环地址，浏览器没有可复用的连接，这一类串域问题从根上消失。
+build_relay_vhost() {
+  [ -s "$RELAY_PINNED_IPS" ] || { log "回环地址分组跳过：绑定表不存在"; return 1; }
+
+  _tmp="$RELAY_VHOST.new"
+  {
+    echo "# 由模块 $MODID 自动生成，请勿手改"
+    echo "# 回环地址分组：同一行的域名，其上游 IP 完全相同"
+    echo "# 格式：本地地址<TAB>域名 [域名...]"
+    echo "# 用途：hosts 按此表写地址，中继按此表监听；改动后需重启中继"
+    grep -vE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | awk '
+      {
+        d = $1
+        if (d in seen) next
+        seen[d] = 1
+        key = ""
+        for (i = 2; i <= NF; i++) key = key " " $i
+        if (!(key in gid)) { gid[key] = ++n }
+        members[gid[key]] = members[gid[key]] " " d
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          addr = (i <= 120) ? ("127.0.0." i) : "127.0.0.1"
+          s = members[i]
+          gsub(/^[[:space:]]+/, "", s)
+          gsub(/[[:space:]]+$/, "", s)
+          printf "%s\t%s\n", addr, s
+        }
+      }
+    ' 2>/dev/null
+  } > "$_tmp" 2>/dev/null
+
+  [ -s "$_tmp" ] || { rm -f "$_tmp"; log "回环地址分组失败：结果为空"; return 1; }
+  mv -f "$_tmp" "$RELAY_VHOST" 2>/dev/null || { cp -f "$_tmp" "$RELAY_VHOST"; rm -f "$_tmp"; }
+  chown 0:0 "$RELAY_VHOST" 2>/dev/null
+  chmod 0644 "$RELAY_VHOST" 2>/dev/null
+
+  _g="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_VHOST" 2>/dev/null | tr -d ' ')"
+  [ -z "$_g" ] && _g=0
+  log "回环地址分组已生成：$_g 组（不同上游 IP 走不同回环地址）"
   return 0
 }
 
@@ -269,12 +325,18 @@ run_hosts_optimize() {
 # 保证绑定表一定存在 —— 中继没有它会拒绝启动。
 refresh_pinned_table() {
   if [ "$(conf_get HOSTS_OPTIMIZE 0)" = "1" ]; then
-    run_hosts_optimize && return 0
+    if run_hosts_optimize; then
+      build_relay_vhost >/dev/null 2>&1
+      return 0
+    fi
     log "优选未成功，退回按源严格绑定"
     build_relay_pinned_ips || return 1
+    build_relay_vhost >/dev/null 2>&1
     return 0
   fi
-  build_relay_pinned_ips
+  build_relay_pinned_ips || return 1
+  build_relay_vhost >/dev/null 2>&1
+  return 0
 }
 
 # 重建域名清单与绑定表（不涉及下载）
@@ -289,8 +351,13 @@ rebuild_tables() {
 # 源选择变更、开关切换、下载失败后的兜底都走这里。
 apply_all() {
   rebuild_tables || { log "派生表重建失败"; return 1; }
+  # 顺序很重要：先起中继，再写 hosts。
+  # 回环地址分组要求每个 127.0.0.x 都已经在监听；反过来的话中间会出现
+  # 「hosts 指向尚未监听的地址」的空窗，那几个域名直接连接被拒。
+  # start_relay 发现某个地址没起来时会自愈回退成单一 127.0.0.1，
+  # 此时 build_merged 看到分组表已被移走，自然会写回 127.0.0.1。
+  start_relay || log "警告：中继重启失败，GitHub 域名可能不可达"
   mount_hosts || { log "挂载失败"; return 1; }
-  start_relay || { log "警告：中继重启失败，GitHub 域名可能不可达"; return 1; }
   return 0
 }
 
@@ -311,6 +378,9 @@ sync_relay_domains() {
     echo "#  本文件同时是白名单来源，改动后需重启中继才生效。"
     echo "# ============================================================"
     emit_source_mappings | awk '{print $1}'
+    # 内置补充域名同样要进白名单 —— 否则 hosts 把它们指向中继，
+    # 中继却因「不在白名单」直接拒绝，域名反而从「直连不通」变成「必不通」。
+    extra_domain_lines | awk '{print $1}'
     # 自定义附加规则里的域名也要纳入，否则自定义规则会被中继拦掉
     if [ "$(conf_get CUSTOM_HOSTS_ENABLE 1)" = "1" ] && [ -f "$CUSTOM_HOSTS" ]; then
       grep -vE '^[[:space:]]*(#|$)' "$CUSTOM_HOSTS" 2>/dev/null |

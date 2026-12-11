@@ -359,6 +359,49 @@ func loadPinnedFile(path string) (*PinnedIPs, error) {
 	return pinned, nil
 }
 
+// loadVhostFile reads "local-address domain [domain...]" lines and returns
+// the distinct loopback addresses the relay has to listen on.
+//
+// 127.0.0.1 is always included: it is the fallback address written into hosts
+// for any domain missing from the map, and the shell side probes it to decide
+// whether the relay is up at all.
+func loadVhostFile(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	const maxAddresses = 128
+	seen := map[string]bool{"127.0.0.1": true}
+	out := []string{"127.0.0.1"}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if index := strings.IndexByte(line, '#'); index >= 0 {
+			line = strings.TrimSpace(line[:index])
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		ip := net.ParseIP(fields[0])
+		if ip == nil || ip.To4() == nil || !ip.IsLoopback() {
+			continue
+		}
+		key := ip.To4().String()
+		if seen[key] {
+			continue
+		}
+		if len(out) >= maxAddresses {
+			break
+		}
+		seen[key] = true
+		out = append(out, key)
+	}
+	return out, nil
+}
+
 // SeedIPs holds statically configured fallback addresses per domain.
 //
 // 中继模式下 hosts 里的真实 IP 全部被剔除（域名指向 127.0.0.1），真实 IP 靠
@@ -460,6 +503,11 @@ func main() {
 		"one \"IP\" (all domains) or \"domain IP\" (one domain) per line")
 	pinnedFile := flag.String("pinned", "", "non-optimal mode: file with strictly bound \"domain IP\" lines; "+
 		"the relay then skips DoH/UDP resolution and probing and only uses these addresses")
+	vhostFile := flag.String("vhost", "", "file with \"local-address domain [domain...]\" lines; the relay "+
+		"additionally listens on every listed loopback address. Domains with different upstreams must not "+
+		"share one local address: browsers reuse an existing HTTP/2 connection for another host that "+
+		"resolves to the same IP when the certificate covers both, and the request then reaches the "+
+		"wrong upstream (e.g. \"Fastly error: unknown domain\")")
 
 	// hosts 优选模式（实验性）：一次性离线测速，产出新的绑定表后退出。
 	// 不监听端口、不转发流量，与中继运行模式互斥。
@@ -565,15 +613,51 @@ func main() {
 		log.Fatal("no listener configured")
 	}
 
+	// 回环地址分组：把 -http/-https 的本地地址按 vhost 展开成多个监听。
+	//
+	// 为什么需要：所有域名在 hosts 里都写成 127.0.0.1 时，浏览器会把它们
+	// 当作同一台服务器；证书 SAN 重叠时会把 A 域名的请求直接放进已经建好的
+	// B 域名的 HTTP/2 连接里。实测 Fastly 边缘对任何 SNI 都返回
+	// CN=*.github.io 的证书且 SAN 含 github.com，于是 github.com 的请求可能
+	// 落到 github.io / raw.githubusercontent.com 的上游，返回
+	// "Fastly error: unknown domain: github.com"。
+	// 给每个上游 IP 组分配独立回环地址，从根上切断这种复用。
+	if *vhostFile != "" {
+		locals, verr := loadVhostFile(*vhostFile)
+		if verr != nil {
+			log.Printf("read vhost file %s: %v (keeping a single address)", *vhostFile, verr)
+		} else if len(locals) > 1 {
+			base := append([]listenerConfig(nil), configs...)
+			configs = configs[:0]
+			for _, c := range base {
+				_, port, perr := net.SplitHostPort(c.addr)
+				if perr != nil {
+					configs = append(configs, c)
+					continue
+				}
+				for _, ip := range locals {
+					configs = append(configs, listenerConfig{net.JoinHostPort(ip, port), c.port})
+				}
+			}
+			log.Printf("vhost mode: %d loopback address(es)", len(locals))
+		}
+	}
+
 	listeners := make([]net.Listener, 0, len(configs))
 	errCh := make(chan error, len(configs))
-	for _, config := range configs {
+	for index, config := range configs {
 		listener, err := net.Listen("tcp", config.addr)
 		if err != nil {
-			for _, opened := range listeners {
-				_ = opened.Close()
+			// 第一个监听必须成功；其余回环地址失败只影响该地址上的域名，
+			// 不该连累整个中继（否则所有域名一起不可达）。
+			if index == 0 {
+				for _, opened := range listeners {
+					_ = opened.Close()
+				}
+				log.Fatalf("listen %s: %v", config.addr, err)
 			}
-			log.Fatalf("listen %s: %v", config.addr, err)
+			log.Printf("listen %s: %v (skipping this address)", config.addr, err)
+			continue
 		}
 		listeners = append(listeners, listener)
 		log.Printf("listening on %s", listener.Addr())

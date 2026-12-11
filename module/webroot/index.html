@@ -441,7 +441,7 @@ function renderStatus(d) {
   else setBadge("m-badge", "m-text", "err", m.text);
 
   setText("e-rules", Number(d.effective.rules).toLocaleString() + " 条");
-  setText("e-relay", Number(d.effective.relay) + " 条 → 127.0.0.1");
+  setText("e-relay", Number(d.effective.relay) + " 条 → 本地中继");
   setText("e-bytes", fmtBytes(d.effective.bytes));
   setText("m-src", m.source || "（系统原始）");
 
@@ -474,11 +474,11 @@ function renderStatus(d) {
   }
 
   if (d.relay.state === "running" && d.relay.listening > 0) {
-    checks.push(["ok", "中继监听正常", "127.0.0.1:443 已就绪"]);
+    checks.push(["ok", "中继监听正常", "本地回环地址 443 已就绪"]);
   } else if (d.relay.state === "running") {
     checks.push(["warn", "中继进程在但端口未监听", "PID " + (d.relay.pid || "?")]);
   } else {
-    checks.push(["err", "中继未运行", "hosts 指向 127.0.0.1 但无人转发，访问会全部失败"]);
+    checks.push(["err", "中继未运行", "hosts 指向本地回环地址但无人转发，访问会全部失败"]);
   }
 
   if (d.effective.relay > 0 && d.relay.state !== "running") {
@@ -551,7 +551,7 @@ function renderStatus(d) {
     let warn = false, text = "";
     if (live === "none") {
       warn = true;
-      text = "中继未在运行 —— hosts 指向的 127.0.0.1 无人转发，GitHub 将不可达。";
+      text = "中继未在运行 —— hosts 指向的本地回环地址无人转发，GitHub 将不可达。";
     } else if (live === "stale") {
       warn = true;
       text = "运行中的中继指向的不是当前绑定表，可能仍在用旧 IP。点「立即更新」或等守护进程自愈即可修正。";

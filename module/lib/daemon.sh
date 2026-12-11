@@ -46,9 +46,27 @@ if [ "$(conf_get HOSTS_OPTIMIZE 0)" = "1" ]; then
 fi
 
 # ---- 主循环 ----
+# 两层节奏：
+#   · 慢轮（DAEMON_INTERVAL，默认 300 秒）：更新、共存巡检、上下文与 NUL
+#     检查、解析自检等完整逻辑。
+#   · 快检（MOUNT_WATCH_INTERVAL，默认 20 秒）：只做毫秒级的「中继还活着吗」
+#     「/system/etc/hosts 还是不是本模块挂载的」。
+#
+# 为什么必须拆开：hosts 一旦被别的模块顶掉、或挂载丢失，GitHub 域名就会
+# 回落到系统解析。本网络实测 github.com 的系统解析结果会被投毒到 Fastly
+# 边缘（185.199.108.133），而 Fastly 对任何 SNI 都返回 CN=*.github.io 的证书
+# 且 SAN 里含 github.com，于是 TLS 握手照样通过、到 HTTP 层才报
+# 「Fastly error: unknown domain: github.com」。
+# 原来最长要等 5 分钟才自愈，现在最长 20 秒。
 while true; do
   _interval="$(conf_get DAEMON_INTERVAL 300)"
   [ -z "$_interval" ] && _interval=300
+  case "$_interval" in ''|*[!0-9]*) _interval=300 ;; esac
+
+  _fast="$(conf_get MOUNT_WATCH_INTERVAL 20)"
+  case "$_fast" in ''|*[!0-9]*) _fast=20 ;; esac
+  [ "$_fast" -lt 5 ] && _fast=5
+  [ "$_fast" -gt "$_interval" ] && _fast="$_interval"
 
   # 中继守护：中继挂掉时 hosts 指向的 127.0.0.1 会导致全部请求失败，
   # 因此中继优先级高于 hosts 挂载自愈。
@@ -154,5 +172,36 @@ while true; do
     fi
   fi
 
-  sleep "$_interval"
+  # ---- 快检段：慢轮之间只做最便宜的两件事 ----
+  # 中继比挂载更致命：中继没跑时 hosts 指向的回环地址无人转发，
+  # 所有 GitHub 域名一起挂掉。所以先查中继。
+  _tick=0
+  while [ "$_tick" -lt "$_interval" ]; do
+    if [ "$(conf_get RELAY_ENABLE 1)" = "1" ]; then
+      if ! relay_alive; then
+        log "快检：中继未运行，立即重启"
+        start_relay >/dev/null 2>&1
+        relay_log_rotate
+      elif ! relay_args_match; then
+        log "快检：中继参数与配置不一致，重启以应用配置"
+        start_relay >/dev/null 2>&1
+        relay_log_rotate
+      fi
+    fi
+
+    # 挂载在快检里恢复的前提是「不是本模块挂载」这个信号可信：
+    # 必须先清掉 merged_hosts 路径上的外来 bind，否则 stat 拿到的是
+    # 对方的 inode，会把自己的挂载误判成「被顶掉」，每 20 秒白重挂一次。
+    if [ "$(conf_get MOUNT_ENABLE 1)" = "1" ]; then
+      _qt="$(detect_sys_hosts)"
+      if ! is_our_mount "$_qt"; then
+        log "快检：$_qt 已不是本模块挂载，立即恢复"
+        clear_foreign_bind_on_merged "$MERGED_HOSTS" >/dev/null 2>&1
+        mount_hosts >/dev/null 2>&1
+      fi
+    fi
+
+    sleep "$_fast"
+    _tick=$((_tick + _fast))
+  done
 done

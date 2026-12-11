@@ -26,6 +26,7 @@ RELAY_LOG="$LOG_DIR/relay.log"
 RELAY_ALLOWLIST="$HOSTS_DIR/relay_allowlist.txt"
 RELAY_DENY_IPS="$HOSTS_DIR/relay_deny_ips.txt"
 RELAY_PINNED_IPS="$HOSTS_DIR/relay_pinned_ips.txt"
+RELAY_VHOST="$HOSTS_DIR/relay_vhost.txt"
 
 # ---- 由 relay_domains.txt 生成中继白名单 ----
 # 白名单与 hosts 中继域名必须保持一致，否则会出现「hosts 指向中继、
@@ -122,7 +123,10 @@ relay_cmdline() {
 #
 # 现在中继只有一个上游来源（-pinned），所以判据很简单：
 # 运行中的实例必须带 -pinned，且指向的必须就是当前的绑定表路径。
+# 回环地址分组表同理：文件在就该带 -vhost，文件不在就不该带。
 relay_args_match() {
+  _want_vhost=0
+  [ -s "$RELAY_VHOST" ] && _want_vhost=1
   for _p in $(relay_pids); do
     _cmd="$(relay_cmdline "$_p")"
     case "$_cmd" in
@@ -130,11 +134,49 @@ relay_args_match() {
       *) continue ;;
     esac
     case "$_cmd" in
-      *"-pinned $RELAY_PINNED_IPS"*) return 0 ;;
+      *"-pinned $RELAY_PINNED_IPS"*) : ;;
       *) return 1 ;;
     esac
+    if [ "$_want_vhost" = "1" ]; then
+      case "$_cmd" in
+        *"-vhost $RELAY_VHOST"*) : ;;
+        *) return 1 ;;
+      esac
+      # 分组表内容变化（切源、源更新、增删域名）在命令行里看不出来，
+      # 但新地址如果没被监听，hosts 指向它的域名会直接连接被拒。
+      # 这里逐个核对，发现没监听就重启中继补上。
+      _vh_port="$(conf_get RELAY_HTTPS 127.0.0.1:443)"
+      _vh_port="${_vh_port##*:}"
+      for _va in $(relay_vhost_addrs); do
+        relay_addr_listening "$_va" "$_vh_port" || return 1
+      done
+    else
+      case "$_cmd" in
+        *"-vhost "*) return 1 ;;
+      esac
+    fi
+    return 0
   done
   return 1
+}
+
+# ---- 分组表里的本地地址 ----
+relay_vhost_addrs() {
+  [ -s "$RELAY_VHOST" ] || return 0
+  grep -vE '^[[:space:]]*(#|$)' "$RELAY_VHOST" 2>/dev/null | awk '{print $1}' | sort -u
+}
+
+# ---- 某个回环地址是否真的在监听 ----
+# 只查端口不够：中继没为某个地址开监听时，hosts 指向该地址的域名会直接
+# 「连接被拒」，比整个中继没起更隐蔽 —— 表现是部分域名不通。
+relay_addr_listening() {
+  _a="$1"
+  _ap="${2:-443}"
+  _hexa="$(printf '%s' "$_a" | awk -F. '{ printf "%02X%02X%02X%02X", $4, $3, $2, $1 }' 2>/dev/null)"
+  _hexp="$(printf '%04X' "$_ap" 2>/dev/null)"
+  [ -n "$_hexa" ] && [ -n "$_hexp" ] || return 1
+  awk -v want="$_hexa:$_hexp" 'toupper($2) == want && $4 == "0A" { found = 1; exit } END { exit !found }' \
+    /proc/net/tcp 2>/dev/null
 }
 
 # ---- 端口是否已被占用 ----
@@ -238,6 +280,15 @@ start_relay() {
   [ -z "$_pin_n" ] && _pin_n=0
   log "中继以绑定模式启动：$_pin_n 条域名->IP 绑定，不做解析与探测"
 
+  # 回环地址分组：分组表存在才传。中继会按表为每个本地地址各开一组监听，
+  # 这样不同上游 IP 的域名不会共用同一个「服务器身份」，
+  # 浏览器也就没机会把 A 域名的请求复用成 B 域名的连接（见 lib/sources.sh）。
+  if [ -s "$RELAY_VHOST" ]; then
+    _args="$_args -vhost $RELAY_VHOST"
+    _vh_n="$(relay_vhost_addrs | wc -l | tr -d ' ')"
+    log "回环地址分组：$_vh_n 个本地地址"
+  fi
+
   # 用 setsid 脱离当前会话，避免被调用方 shell 退出时连带终止
   if command -v setsid >/dev/null 2>&1; then
     setsid nohup "$RELAY_BIN" $_args >> "$RELAY_LOG" 2>&1 < /dev/null &
@@ -269,6 +320,26 @@ start_relay() {
           return 1
           ;;
       esac
+      # 分组表要求每个地址都真的在监听。只要有一个没起来，就回退成
+      # 单一 127.0.0.1 —— 否则 hosts 指向那个地址的域名会直接连接被拒，
+      # 表现为「部分域名不通」，比整体不可用更难排查。
+      _vh_bad=""
+      _vh_port="${_https##*:}"
+      for _va in $(relay_vhost_addrs); do
+        relay_addr_listening "$_va" "$_vh_port" || _vh_bad="$_vh_bad $_va"
+      done
+      if [ -n "$_vh_bad" ]; then
+        log "警告：中继未能监听回环地址$_vh_bad，回退为单一 127.0.0.1"
+        mv -f "$RELAY_VHOST" "$RELAY_VHOST.bad" 2>/dev/null
+        kill "$_pid" 2>/dev/null
+        rm -f "$RELAY_PID" 2>/dev/null
+        if [ "${_relay_vh_retried:-0}" = "0" ]; then
+          _relay_vh_retried=1
+          start_relay && return 0
+        fi
+        return 1
+      fi
+
       log "中继已启动：PID $_pid，监听 $_http / $_https"
       return 0
     fi

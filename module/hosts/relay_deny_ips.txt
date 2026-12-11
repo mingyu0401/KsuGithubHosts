@@ -22,3 +22,19 @@ github.com 185.199.108.133
 github.com 185.199.109.133
 github.com 185.199.110.133
 github.com 185.199.111.133
+
+# 同一族的主站域名同样不能落到 Fastly 边缘（Pages / 静态资源 IP）。
+# 这类误绑定只可能来自源列表写错，但一旦发生就是整站 404，
+# 而 185.199.x 对 githubusercontent 家族是正常工作的，不能全局封。
+api.github.com 185.199.108.133
+api.github.com 185.199.109.133
+api.github.com 185.199.110.133
+api.github.com 185.199.111.133
+gist.github.com 185.199.108.133
+gist.github.com 185.199.109.133
+gist.github.com 185.199.110.133
+gist.github.com 185.199.111.133
+codeload.github.com 185.199.108.133
+codeload.github.com 185.199.109.133
+codeload.github.com 185.199.110.133
+codeload.github.com 185.199.111.133

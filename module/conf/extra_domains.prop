@@ -1,0 +1,46 @@
+# ============================================================
+#  内置补充域名（模块自带，两个内置源的 hosts 里普遍都没有）
+#
+#  格式：域名|IP列表（空格分隔，按顺序尝试）|说明
+#
+#  ---- 为什么需要这个文件 ----
+#  GitHub 在 2025 年把 Release 产物下载迁到了
+#  release-assets.githubusercontent.com（形如
+#  https://release-assets.githubusercontent.com/github-production-release-asset/…?jwt=…），
+#  但 ineo6/hosts 与 GitHub520 的列表里都还没有这个域名。
+#
+#  缺了它会发生什么：浏览器绕过 hosts 直接解析这个域名，中国大陆网络下
+#  解析结果经常被投毒到 Fastly 边缘（185.199.108~111.133），而 Fastly
+#  对未配置的域名只在 HTTP 层报错，TLS 层是通的（证书 SAN 里连 github.com
+#  都有），于是表现为「下载失败」或「Fastly error: unknown domain」。
+#
+#  ---- 规则 ----
+#  · 只有「源里没有这个域名」时才追加，源给了 IP 就以源为准，
+#    默认模式的「严格绑定」语义不变。
+#  · 追加的域名同样进入中继白名单与严格绑定表，由中继转发。
+#  · 下面的 IP 都是 Fastly 边缘（*.githubusercontent.com 同族共用这四个），
+#    已实测可服务所列域名。
+#  · 想自己补充别的域名，照格式加一行即可；删掉对应行就恢复原状。
+# ============================================================
+
+# Release 产物下载（2025 起 GitHub 换到这个域名，下载 APK/EXE 必用）
+release-assets.githubusercontent.com|185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133|Release 产物直链
+
+# 旧版 Release 重定向目标，部分老链接仍会跳到这里
+github-releases.githubusercontent.com|185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133|旧版 Release 重定向
+
+# 私有仓库里的附件图片（Release 说明、Issue/PR 图片）
+private-user-images.githubusercontent.com|185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133|私有仓库图片
+
+# Gist 原始内容（raw gist 链接）
+gist.githubusercontent.com|185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133|Gist 原始内容
+
+# Marketplace 截图与图标
+marketplace-images.githubusercontent.com|185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133|Marketplace 图片
+
+# GHCR 包文件与容器层（ghcr.io 拉取）
+github-registry-files.githubusercontent.com|185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133|GHCR 包文件
+pkg-containers.githubusercontent.com|185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133|GHCR 容器层
+
+# 旧版 issue/PR 图片域名，老页面仍在引用
+cloud.githubusercontent.com|185.199.108.133 185.199.109.133 185.199.110.133 185.199.111.133|旧版图片域名
