@@ -6,8 +6,10 @@
 #    1 → 开启优选：允许多选源，对每个域名的多个候选 IP 实测后选最快
 #    0 → 关闭优选：回到默认模式，强制收敛成【单个】源，严格绑定
 #
-#  开启时必须跑一次优选（这是需求里「手动打开此模式开关之后」的触发点）。
-#  关闭时必须把多选收敛回单选 —— enforce_source_selection 负责这件事。
+#  性能约定：这个脚本会被 ksu.exec 同步等待（页面在这期间完全冻结）。
+#  实测一轮优选要 20~30 秒，绝不能在这里跑，否则页面直接冻住七八秒以上。
+#  这里只切开关、收敛源选择就返回；重建、下载、实测交给 lib/apply_bg.sh，
+#  前端轮询 snapshot.sh 的 job 字段看进度。
 # ============================================================
 
 MODID="github_hosts_boost"
@@ -41,28 +43,24 @@ enforce_source_selection || {
   exit 1
 }
 
-# ---- 让配置生效 ----
-# 优先走完整更新（新选中的源可能还没下载过）。
-# 下载失败时仍要用本地已有文件重建，否则 hosts 会指向没有绑定 IP 的中继。
-if ! sh "$MODDIR/lib/update.sh" >/dev/null 2>&1; then
-  log "优选开关后更新失败，改用本地源文件重建"
-  if ! apply_all; then
-    conf_set HOSTS_OPTIMIZE "$_was"
-    enforce_source_selection >/dev/null 2>&1
-    echo "生效失败，已恢复原开关状态"
-    exit 1
-  fi
+# ---- 交给后台：不阻塞，已有任务则登记重跑 ----
+if [ "$_val" = "1" ]; then
+  _label="开启优选：实测各候选 IP"
+else
+  _label="关闭优选：重建严格绑定"
 fi
 
-_n_pin="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | tr -d ' ')"
-[ -z "$_n_pin" ] && _n_pin=0
-_sel="$(selected_sources 2>/dev/null | tr '\n' ' ')"
+queue_apply_bg "$_label"
+case "$?" in
+  0) _note="正在后台生效" ;;
+  2) _note="另一轮正在运行，结束后自动再跑一次" ;;
+  *) apply_fast; _note="已用本地数据生效" ;;
+esac
 
+_sel="$(selected_sources 2>/dev/null | tr '\n' ' ')"
 if [ "$_val" = "1" ]; then
-  _opt_note="已实测各候选 IP"
-  [ -f "$OPTIMIZE_STAMP" ] && _opt_note="已实测（$(cat "$OPTIMIZE_STAMP" 2>/dev/null)）"
-  echo "hosts 优选模式已开启：源 [$_sel]，绑定 $_n_pin 条，$_opt_note"
+  echo "优选模式已开启：源 [$_sel]；$_note，稍后给出实测结果"
 else
-  echo "已回到默认模式：源 [$_sel]，严格绑定 $_n_pin 条"
+  echo "已回到默认模式：源 [$_sel]，严格绑定；$_note"
 fi
 exit 0

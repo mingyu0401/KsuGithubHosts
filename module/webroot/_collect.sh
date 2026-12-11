@@ -48,7 +48,14 @@ _esc() {
 }
 
 # ---- 一次读多个配置键 ----
-# 用法：_conf_multi 键1 默认1 键2 默认2 键3 默认3 -> 输出三个值（空格分隔）
+# 用法：_conf_multi 键1 默认1 键2 默认2 键3 默认3 -> 三个值，一行一个
+#
+# 为什么一行一个、再用 while read 装回变量：
+#   SELECTED_SOURCES 这类值本身就含空格（"ineo6 github520"），
+#   如果用空格分隔再 `set -- $()` 会被二次拆词，多选源在页面上只剩第一个。
+#   值里绝不会出现换行，所以换行做分隔符是安全的。
+#   注意不能用 awk 的 %c / \037：不同 awk 实现对 %c 的处理不一致
+#   （实测设备上的 awk 会输出字符 "3" 而不是字节 0x1F）。
 _conf_multi() {
   awk -F= -v k1="$1" -v d1="$2" -v k2="$3" -v d2="$4" -v k3="$5" -v d3="$6" '
     {
@@ -66,9 +73,25 @@ _conf_multi() {
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v2)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v3)
       gsub(/["\047]/, "", v1); gsub(/["\047]/, "", v2); gsub(/["\047]/, "", v3)
-      printf "%s %s %s\n", v1, v2, v3
+      printf "%s\n%s\n%s\n", v1, v2, v3
     }
   ' "$CONF_FILE" 2>/dev/null
+}
+
+# 装进 CF1 / CF2 / CF3（在【当前 shell】里赋值，不起子进程）
+_conf3() {
+  CF1=""; CF2=""; CF3=""
+  _c3_i=0
+  while IFS= read -r _c3_v; do
+    _c3_i=$((_c3_i + 1))
+    case "$_c3_i" in
+      1) CF1="$_c3_v" ;;
+      2) CF2="$_c3_v" ;;
+      3) CF3="$_c3_v" ;;
+    esac
+  done <<EOF
+$(_conf_multi "$1" "$2" "$3" "$4" "$5" "$6")
+EOF
 }
 
 # ---- 读一个小文件里的单行值（内建 read，不起子进程）----
@@ -202,7 +225,7 @@ collect_status() {
   fi
 
   # ---- 6. 各清单条数（一次 awk 读全部文件）----
-  allow_n=0; domain_n=0; pinned_n=0; deny_n=0; cand_n=0; pinned_domains=0
+  allow_n=0; domain_n=0; pinned_n=0; deny_n=0; cand_n=0; pinned_domains=0; pinned_ips=0
   _files=""
   for _f in "$RELAY_ALLOWLIST" "$RELAY_DOMAINS" "$RELAY_PINNED_IPS" "$RELAY_DENY_IPS" "$RELAY_CANDIDATES"; do
     [ -f "$_f" ] && _files="$_files $_f"
@@ -214,22 +237,23 @@ collect_status() {
       /^[[:space:]]*(#|$)/ { next }
       {
         cnt[FILENAME]++
-        if (FILENAME == P) dom[$1] = 1
+        if (FILENAME == P) { dom[$1] = 1; addr += NF - 1 }
       }
       END {
         pd = 0; for (k in dom) pd++
-        printf "%d %d %d %d %d %d\n", cnt[A] + 0, cnt[D] + 0, cnt[P] + 0, cnt[Y] + 0, cnt[C] + 0, pd
+        printf "%d %d %d %d %d %d %d\n", cnt[A] + 0, cnt[D] + 0, cnt[P] + 0, cnt[Y] + 0, cnt[C] + 0, pd, addr + 0
       }
     ' $_files 2>/dev/null)
     allow_n="${1:-0}"; domain_n="${2:-0}"; pinned_n="${3:-0}"
     deny_n="${4:-0}"; cand_n="${5:-0}"; pinned_domains="${6:-0}"
+    pinned_ips="${7:-0}"
   fi
 
   # ---- 7. 配置：一次取三个键 ----
-  set -- $(_conf_multi HOSTS_OPTIMIZE 0 UPDATE_ENABLE 1 UPDATE_INTERVAL_HOURS 2)
-  opt_on="$(_num "${1:-0}")"
-  upd_enable="$(_num "${2:-1}")"
-  upd_hours="$(_num "${3:-2}")"
+  _conf3 HOSTS_OPTIMIZE 0 UPDATE_ENABLE 1 UPDATE_INTERVAL_HOURS 2
+  opt_on="$(_num "$CF1")"
+  upd_enable="$(_num "$CF2")"
+  upd_hours="$(_num "$CF3")"
 
   # ---- 8. 优选信息 ----
   opt_last="从未"
@@ -253,6 +277,24 @@ collect_status() {
   # ---- 10. 版本 ----
   mod_version=""
   [ -f "$MODDIR/module.prop" ] && mod_version="$(_read_one_ver "$MODDIR/module.prop")"
+
+  # ---- 11. 后台任务（换源 / 开关优选后触发的下载与实测）----
+  # 状态文件首行形如 "running 选源后更新与优选"。
+  # 只认「running 且进程真的还活着」，避免进程被杀后页面永远转圈。
+  job_word=""
+  job_text=""
+  if [ -f "$JOB_STATE" ]; then
+    _js=""
+    { read -r _js < "$JOB_STATE"; } 2>/dev/null
+    case "$_js" in
+      "running "*) job_word="running"; job_text="${_js#running }" ;;
+      "done "*)    job_word="done";    job_text="${_js#done }" ;;
+      "failed "*)  job_word="failed";  job_text="${_js#failed }" ;;
+    esac
+  fi
+  job_on=0
+  if [ "$job_word" = "running" ] && job_running; then job_on=1; fi
+  [ "$job_on" = "0" ] && [ "$job_word" = "running" ] && job_word="stale"
 }
 
 # module.prop 里 version 不在首行，单独按 key 取
@@ -297,6 +339,7 @@ emit_status_body() {
     "domains": $(_num "$domain_n"),
     "pinned": $(_num "$pinned_n"),
     "pinnedDomains": $(_num "$pinned_domains"),
+    "pinnedIps": $(_num "$pinned_ips"),
     "deny": $(_num "$deny_n")
   },
   "optimize": {
@@ -311,6 +354,11 @@ emit_status_body() {
     "enabled": $(_num "$upd_enable"),
     "intervalHours": $(_num "$upd_hours"),
     "hoursAgo": $(_nums "$upd_ago")
+  },
+  "job": {
+    "running": $(_num "$job_on"),
+    "state": "$(_esc "$job_word")",
+    "label": "$(_esc "$job_text")"
   }
 EOF
 }
@@ -321,10 +369,10 @@ EOF
 collect_sources() {
   migrate_legacy_sources >/dev/null 2>&1
 
-  set -- $(_conf_multi HOSTS_OPTIMIZE 0 ACTIVE_SOURCE "" SELECTED_SOURCES "")
-  _opt="$(_num "${1:-0}")"
-  _active="${2:-}"
-  _sel_raw="${3:-}"
+  _conf3 HOSTS_OPTIMIZE 0 ACTIVE_SOURCE "" SELECTED_SOURCES ""
+  _opt="$(_num "$CF1")"
+  _active="$CF2"
+  _sel_raw="$CF3"
 
   # 当前生效的源：与 selected_sources 的语义保持一致，但不做写回
   if [ "$_opt" = "1" ]; then

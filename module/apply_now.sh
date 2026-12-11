@@ -56,7 +56,7 @@ backup_system_hosts
 
 echo ""
 echo "[3/3] 挂载 ..."
-if mount_hosts; then
+if mount_hosts force; then
   echo "[成功] hosts 已覆盖生效（未重启）"
   echo ""
   echo "当前生效记录数：$(grep -cE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+' "$SYS_HOSTS" 2>/dev/null | tr -d ' ')"

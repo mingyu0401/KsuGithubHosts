@@ -34,10 +34,8 @@ if ! enforce_source_selection; then
   exit 1
 fi
 
-if ! apply_all; then
-  echo "已删除「$_name」，但重新生效失败，详见 $LOG_FILE"
-  exit 1
-fi
+# 重建与下载都交给后台（同换源按钮，不能把页面冻住）
+queue_apply_bg "删源后更新"
 
 echo "已删除源「$_name」；当前生效源 [$(selected_sources 2>/dev/null | tr '\n' ' ')]"
 exit 0

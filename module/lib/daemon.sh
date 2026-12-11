@@ -167,8 +167,14 @@ while true; do
   if [ "$(conf_get UPDATE_ENABLE 1)" = "1" ]; then
     _hours="$(conf_get UPDATE_INTERVAL_HOURS 2)"
     if is_stale_hours "$_hours"; then
-      log "距离上次更新已超过 $_hours 小时，执行更新"
-      sh "$GH_DIR/lib/update.sh" >/dev/null 2>&1
+      # WebUI 触发的后台任务（下载/优选/重挂）正在跑时让路：
+      # 两套流程同时重建派生表、同时重启中继，只会互相踩挂载。
+      if job_running; then
+        log "后台任务进行中，跳过本轮更新"
+      else
+        log "距离上次更新已超过 $_hours 小时，执行更新"
+        sh "$GH_DIR/lib/update.sh" >/dev/null 2>&1
+      fi
     fi
   fi
 

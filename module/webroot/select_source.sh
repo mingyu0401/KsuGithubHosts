@@ -8,6 +8,10 @@
 #
 #  传入的 ID 数量与当前模式不符时直接拒绝，不做静默截断 ——
 #  「默认模式只能选一个」是硬约束，悄悄丢掉多选的源会让用户以为选上了。
+#
+#  性能约定：这个脚本会被 ksu.exec 同步等待（页面在这期间完全冻结），
+#  所以只写配置就返回，几十毫秒。重建、重启中继、重挂、下载、测速
+#  全部交给 lib/apply_bg.sh；前端轮询 snapshot.sh 的 job 字段看进度。
 # ============================================================
 
 MODID="github_hosts_boost"
@@ -29,7 +33,7 @@ for _a in "$@"; do
   case " $_ids " in *" $_a "*) continue ;; esac
   _ids="$_ids $_a"
 done
-_ids="$(echo "$_ids" | sed 's/^ *//; s/ *$//')"
+_ids="${_ids# }"
 _cnt="$(echo "$_ids" | wc -w | tr -d ' ')"
 
 _opt="$(conf_get HOSTS_OPTIMIZE 0)"
@@ -54,17 +58,16 @@ enforce_source_selection || { echo "源选择收敛失败"; exit 1; }
 
 log "WebUI 选源：[$_ids]（模式：$([ "$_opt" = "1" ] && echo 优选 || echo 默认)）"
 
-# ---- 让配置生效 ----
-# 新选中的源可能还没下载过，优先走完整更新；失败则用本地文件重建。
-if ! sh "$MODDIR/lib/update.sh" >/dev/null 2>&1; then
-  log "选源后更新失败，改用本地源文件重建"
-  if ! apply_all; then
-    echo "生效失败，详见 $LOG_FILE"
-    exit 1
-  fi
-fi
+# ---- 交给后台：先快速重建生效，再下载 + 优选 ----
+# 已有任务在跑时不阻塞、不排队占资源，只登记「结束后再跑一轮」，
+# 这样无论点多少次，最后一次选择都一定生效。
+queue_apply_bg "选源后更新$([ "$_opt" = "1" ] && echo 与优选)"
+case "$?" in
+  0) _note="正在后台生效（下载 + 重建$([ "$_opt" = "1" ] && echo + 优选)）" ;;
+  2) _note="另一轮正在运行，结束后自动再跑一次" ;;
+  *) apply_fast; _note="已用本地数据生效" ;;
+esac
 
-_n_pin="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | tr -d ' ')"
-[ -z "$_n_pin" ] && _n_pin=0
-echo "已选源 [$(selected_sources 2>/dev/null | tr '\n' ' ')]，绑定 $_n_pin 条"
+_sel="$(selected_sources 2>/dev/null | tr '\n' ' ')"
+echo "已选源 [$_sel]；$_note"
 exit 0

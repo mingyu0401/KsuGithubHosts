@@ -117,6 +117,19 @@ relay_cmdline() {
   tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null
 }
 
+# ---- 中继输入文件的指纹 ----
+# 中继把绑定表/分组表/白名单在启动时读进内存，之后不再重读。
+# 所以「文件内容变了但进程没重启」= hosts 按新表写地址、中继按旧表转发，
+# 表现为换源/优选完成后仍然不通。用 mtime:size 判断内容是否变过。
+relay_signature() {
+  for _rs_f in "$RELAY_PINNED_IPS" "$RELAY_VHOST" "$RELAY_ALLOWLIST"; do
+    _rs_s="$(stat -c '%Y:%s' "$_rs_f" 2>/dev/null)"
+    [ -z "$_rs_s" ] && _rs_s="-"
+    printf '%s|' "$_rs_s"
+  done
+  printf '\n'
+}
+
 # ---- 运行中的实例是否带上了绑定表 ----
 # 开关切换、源变更、优选重跑之后，配置可能已经变了但旧进程还在用过期参数服务。
 # 这类「配置与实际不符」必须能被发现，否则 WebUI 显示的状态是假的。
@@ -125,6 +138,16 @@ relay_cmdline() {
 # 运行中的实例必须带 -pinned，且指向的必须就是当前的绑定表路径。
 # 回环地址分组表同理：文件在就该带 -vhost，文件不在就不该带。
 relay_args_match() {
+  # 先比指纹：输入文件变过就必须重启（命令行看不出内容变化）。
+  # 指纹文件缺失（旧版本启动的实例、或升级后第一次检查）也按不一致处理，
+  # 让它重启一次把指纹补上 —— 否则这项保护永远不生效。
+  _ram_cur="$(relay_signature)"
+  _ram_old=""
+  { read -r _ram_old < "$RELAY_SIG"; } 2>/dev/null
+  if [ "$_ram_old" != "$_ram_cur" ]; then
+    return 1
+  fi
+
   _want_vhost=0
   [ -s "$RELAY_VHOST" ] && _want_vhost=1
   for _p in $(relay_pids); do
@@ -144,12 +167,11 @@ relay_args_match() {
       esac
       # 分组表内容变化（切源、源更新、增删域名）在命令行里看不出来，
       # 但新地址如果没被监听，hosts 指向它的域名会直接连接被拒。
-      # 这里逐个核对，发现没监听就重启中继补上。
+      # 一次 awk 取齐全部监听地址再比较（逐个检查要几十个进程，这个函数
+      # 守护进程每 20 秒就要调一次）。
       _vh_port="$(conf_get RELAY_HTTPS 127.0.0.1:443)"
       _vh_port="${_vh_port##*:}"
-      for _va in $(relay_vhost_addrs); do
-        relay_addr_listening "$_va" "$_vh_port" || return 1
-      done
+      [ -z "$(relay_vhost_missing "$_vh_port" 2>/dev/null)" ] || return 1
     else
       case "$_cmd" in
         *"-vhost "*) return 1 ;;
@@ -177,6 +199,36 @@ relay_addr_listening() {
   [ -n "$_hexa" ] && [ -n "$_hexp" ] || return 1
   awk -v want="$_hexa:$_hexp" 'toupper($2) == want && $4 == "0A" { found = 1; exit } END { exit !found }' \
     /proc/net/tcp 2>/dev/null
+}
+
+# ---- 一次性取出某个端口上全部 LISTEN 的本地地址（十六进制，大写）----
+# 替代「每个地址起一次 awk」：分组表有 30 个地址时，逐个检查要 60 个进程，
+# 这里只要 1 个。启动中继的等待循环每轮都要查，差别是几百毫秒。
+relay_listen_addrs() {
+  _lp="${1:-443}"
+  _lhp="$(printf '%04X' "$_lp" 2>/dev/null)"
+  [ -n "$_lhp" ] || return 1
+  awk -v hp=":$_lhp" '
+    toupper($4) == "0A" {
+      n = split($2, a, ":")
+      if (":" a[n] == hp) print toupper(a[1])
+    }
+  ' /proc/net/tcp 2>/dev/null
+}
+
+# ---- 期望的回环地址集合里，有没有没在监听的 ----
+# 输出没监听的地址（十六进制），全部就绪时无输出。
+relay_vhost_missing() {
+  _vm_port="${1:-443}"
+  _vm_want="$(relay_vhost_addrs 2>/dev/null | awk -F. '{ printf "%02X%02X%02X%02X\n", $4, $3, $2, $1 }' 2>/dev/null)"
+  [ -n "$_vm_want" ] || return 0
+  _vm_have=" $(relay_listen_addrs "$_vm_port" 2>/dev/null | tr '\n' ' ')"
+  for _vm_a in $_vm_want; do
+    case "$_vm_have" in
+      *" $_vm_a "*) : ;;
+      *) printf '%s ' "$_vm_a" ;;
+    esac
+  done
 }
 
 # ---- 端口是否已被占用 ----
@@ -207,10 +259,12 @@ kill_all_relays() {
   # 必须等旧进程真正退出再继续。旧进程尚未释放端口时启动新实例，
   # 新实例会 bind 失败立刻退出，而旧进程带着过期参数继续服务 ——
   # 这正是「配置显示非优选、实际跑的是优选」的成因。
+  # 0.1 秒一轮：旧进程通常在几十毫秒内退出，
+  # 固定 sleep 1 会让每次重启白等将近 1 秒。
   _w=0
-  while [ "$_w" -lt 30 ]; do
+  while [ "$_w" -lt 300 ]; do
     [ -z "$(relay_pids)" ] && return 0
-    sleep 1
+    sleep 0.1
     _w=$((_w + 1))
   done
   log "警告：旧中继进程 30 秒内未退出"
@@ -302,7 +356,7 @@ start_relay() {
   # 新进程可能因 bind 冲突已经崩溃退出，此时端口上是旧实例在监听，
   # 旧代码会把这种情况误报成启动成功。
   _i=0
-  while [ "$_i" -lt 10 ]; do
+  while [ "$_i" -lt 25 ]; do   # 25 × 0.2s ≈ 5 秒
     if [ ! -d "/proc/$_pid" ]; then
       log "中继启动失败：进程 $_pid 已退出（端口可能被占用或参数有误）"
       rm -f "$RELAY_PID" 2>/dev/null
@@ -310,6 +364,8 @@ start_relay() {
     fi
     if relay_port_busy "$_https"; then
       echo "$_pid" > "$RELAY_PID" 2>/dev/null
+      # 记下本次启动所依据的输入文件指纹，供 relay_args_match 判断是否需要重启
+      relay_signature > "$RELAY_SIG" 2>/dev/null
       # 最后一道校验：实际跑起来的参数必须真的带上了当前绑定表。
       case "$(relay_cmdline "$_pid")" in
         *"-pinned $RELAY_PINNED_IPS"*) : ;;
@@ -323,13 +379,10 @@ start_relay() {
       # 分组表要求每个地址都真的在监听。只要有一个没起来，就回退成
       # 单一 127.0.0.1 —— 否则 hosts 指向那个地址的域名会直接连接被拒，
       # 表现为「部分域名不通」，比整体不可用更难排查。
-      _vh_bad=""
-      _vh_port="${_https##*:}"
-      for _va in $(relay_vhost_addrs); do
-        relay_addr_listening "$_va" "$_vh_port" || _vh_bad="$_vh_bad $_va"
-      done
+      # 一次 awk 取齐所有监听地址再比较，别在这里按地址数起几十个进程。
+      _vh_bad="$(relay_vhost_missing "${_https##*:}" 2>/dev/null)"
       if [ -n "$_vh_bad" ]; then
-        log "警告：中继未能监听回环地址$_vh_bad，回退为单一 127.0.0.1"
+        log "警告：中继未能监听回环地址 $_vh_bad，回退为单一 127.0.0.1"
         mv -f "$RELAY_VHOST" "$RELAY_VHOST.bad" 2>/dev/null
         kill "$_pid" 2>/dev/null
         rm -f "$RELAY_PID" 2>/dev/null
@@ -344,7 +397,9 @@ start_relay() {
       return 0
     fi
     _i=$((_i + 1))
-    sleep 1
+    # 0.2 秒一轮：中继绑定几十个回环地址通常 <100ms，
+    # 固定 sleep 1 会让每次启动白等接近 1 秒（换源按钮的体感就来自这里）。
+    sleep 0.2
   done
 
   log "中继启动失败：端口 $_https 在 5 秒内未就绪"

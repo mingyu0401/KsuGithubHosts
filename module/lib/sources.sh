@@ -34,10 +34,18 @@ migrate_legacy_sources() {
 
 # ---- 注册表读取 ----
 # 输出所有已注册源的 ID，每行一个。
+# 一个 awk 取齐（旧版 grep|cut|sed|grep 是四个进程，这里每多一次调用
+# 就是多 15ms 左右，重建派生表时会被调用好几轮）。
 source_ids() {
   [ -f "$SOURCES_FILE" ] || return 1
-  grep -vE '^[[:space:]]*(#|$)' "$SOURCES_FILE" 2>/dev/null |
-    cut -d'|' -f1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$'
+  awk -F'|' '
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      id = $1
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", id)
+      if (id != "") print id
+    }
+  ' "$SOURCES_FILE" 2>/dev/null
 }
 
 # 取某个源的整行注册信息。
@@ -81,7 +89,12 @@ source_kind()   { _k="$(source_field "$1" 5)"; [ -z "$_k" ] && _k="custom"; echo
 # 某个源的数据文件路径（下载产物）。
 source_file() { echo "$HOSTS_DIR/src_$1.txt"; }
 
-source_exists() { [ -n "$(source_line "$1")" ]; }
+# 是否存在该源。用 grep -q 直接判定，省掉「取整行再判空」的一次命令替换。
+source_exists() {
+  [ -n "$1" ] || return 1
+  [ -f "$SOURCES_FILE" ] || return 1
+  grep -qE "^[[:space:]]*$1[[:space:]]*\|" "$SOURCES_FILE" 2>/dev/null
+}
 
 # 某个源已下载的记录条数。
 source_records() {
@@ -95,7 +108,19 @@ source_records() {
 # ---- 源选择 ----
 # 当前生效的源 ID 列表，每行一个，顺序即优先级。
 # 调用前应先跑 enforce_source_selection，保证配置自洽。
+#
+# 带缓存：重建一次派生表会反复调用它（候选表、域名清单、白名单、日志），
+# 每次都是「读配置 + 逐个校验 ID 存在」，几十个进程白跑。
+# 缓存按 conf_set 的代次失效，配置一改立刻重算。
+SEL_CACHE=""
+SEL_CACHE_GEN=-1
+
 selected_sources() {
+  if [ "$SEL_CACHE_GEN" = "$SEL_GEN" ] && [ -n "$SEL_CACHE" ]; then
+    printf '%s\n' "$SEL_CACHE"
+    return 0
+  fi
+
   if [ "$(conf_get HOSTS_OPTIMIZE 0)" = "1" ]; then
     _raw="$(conf_get SELECTED_SOURCES "")"
   else
@@ -103,13 +128,19 @@ selected_sources() {
   fi
   [ -n "$_raw" ] || return 1
   _out=""
+  _cache=""
   for _id in $_raw; do
     source_exists "$_id" || continue
     case " $_out " in *" $_id "*) continue ;; esac
     _out="$_out $_id"
+    _cache="$_cache$_id
+"
   done
   [ -z "$_out" ] && return 1
-  for _id in $_out; do echo "$_id"; done
+  SEL_CACHE="${_cache%
+}"
+  SEL_CACHE_GEN="$SEL_GEN"
+  printf '%s\n' "$SEL_CACHE"
 }
 
 # 收敛源选择，把配置写成自洽状态。
@@ -163,15 +194,20 @@ enforce_source_selection() {
 # 按选中源的顺序输出「域名 IP」映射。
 # 一行 hosts 可能有多个域名（1.2.3.4 a.com b.com），必须全部展开，
 # 否则第二个域名会丢映射、变成不可达。
+#
+# 一次 awk 处理所有选中源文件（不漏源、不少进程）：
+# 源文件的先后顺序就是优先级顺序，输出顺序与旧版逐个 grep|awk 完全一致。
 emit_source_mappings() {
+  _em_files=""
   for _id in $(selected_sources); do
     _f="$(source_file "$_id")"
-    [ -f "$_f" ] || continue
-    grep -vE '^[[:space:]]*(#|$)' "$_f" 2>/dev/null |
-      awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
-             for (i = 2; i <= NF; i++) if ($i != "") print $i, $1
-           }'
+    [ -f "$_f" ] && _em_files="$_em_files $_f"
   done
+  [ -n "$_em_files" ] || return 0
+  # shellcheck disable=SC2086
+  awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+         for (i = 2; i <= NF; i++) if ($i != "") print $i, $1
+       }' $_em_files 2>/dev/null
 }
 
 # 生成候选表：优选引擎的输入。
@@ -219,23 +255,29 @@ append_fallback_ips() {
 
   _af_active="$(selected_sources 2>/dev/null | tr '\n' ' ')"
 
+  # 未选中的内置源全部一次性喂给 awk（旧版每个源一次 grep+awk）
+  _af_files=""
   for _af_id in $(source_ids); do
     case " $_af_active " in
       *" $_af_id "*) continue ;;
     esac
     _af_f="$(source_file "$_af_id")"
-    [ -f "$_af_f" ] || continue
-    grep -vE '^[[:space:]]*(#|$)' "$_af_f" 2>/dev/null |
-      awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
-             for (i = 2; i <= NF; i++) if ($i != "") print $i, $1
-           }'
-  done > "$STATE_DIR/.fb_map" 2>/dev/null
-
-  [ -s "$STATE_DIR/.fb_map" ] || { rm -f "$STATE_DIR/.fb_map" 2>/dev/null; return 0; }
+    [ -f "$_af_f" ] && _af_files="$_af_files $_af_f"
+  done
+  : > "$STATE_DIR/.fb_map" 2>/dev/null
+  if [ -n "$_af_files" ]; then
+    # shellcheck disable=SC2086
+    awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+           for (i = 2; i <= NF; i++) if ($i != "") print $i, $1
+         }' $_af_files > "$STATE_DIR/.fb_map" 2>/dev/null
+  fi
 
   # 人工维护的兜底池（conf/fallback_ips.prop）追加在自动兜底之后。
-  # 网络对 GitHub 边缘的屏蔽是轮换的，光靠「其他内置源」可能全被屏蔽，
+  # 网络对 GitHub 边缘的屏蔽是轮换的，光靠「其他内置源」可能全被屏蔽
+  # （尤其所有源都被选中时，上面的自动兜底一条都不会有），
   # 这个池子提供几个实测可用的备用地址。
+  # 注意顺序：必须在「.fb_map 是否为空」判断之前追加，
+  # 否则全选源时会因为 .fb_map 为空而把整个兜底池一起跳过。
   if [ -f "$FALLBACK_IPS_FILE" ]; then
     awk '
       !/^[[:space:]]*(#|$)/ {
@@ -246,47 +288,99 @@ append_fallback_ips() {
     ' "$FALLBACK_IPS_FILE" >> "$STATE_DIR/.fb_map" 2>/dev/null
   fi
 
+  [ -s "$STATE_DIR/.fb_map" ] || { rm -f "$STATE_DIR/.fb_map" 2>/dev/null; return 0; }
+
+  # 只补「目标表里已有的域名」，并且跳过已经出现过的「域名 IP」对。
+  # 目标表可能已经是「域名 ip1 ip2 ...」的多地址行，第一遍要把整行都收进来，
+  # 否则会把同一个地址重复追加（实测出现过 github.com 同一行里同一 IP 两次）。
   awk '
-    NR == FNR { if ($1 !~ /^#/) have[$1] = 1; next }
+    NR == FNR {
+      if ($1 !~ /^#/) {
+        dom[$1] = 1
+        for (i = 2; i <= NF; i++) pair[$1 "|" $i] = 1
+      }
+      next
+    }
     {
-      dom = $1
-      if (!(dom in have)) next
-      key = dom "|" $2
+      d = $1
+      if (!(d in dom)) next
+      key = d "|" $2
+      if (key in pair) next
       if (key in seen) next
       seen[key] = 1
-      print dom, $2
+      print d, $2
     }
   ' "$_af_tgt" "$STATE_DIR/.fb_map" 2>/dev/null
   rm -f "$STATE_DIR/.fb_map" 2>/dev/null
 }
 
+# 把「域名 IP」逐行表压成「域名 ip1 ip2 ...」—— 一个域名一行。
+#
+# 为什么必须压：
+#   · 优选模式的语义是「为每个域名选出一条最快 IP」，产出的表应当等于
+#     域名条数。原来保留「一行一个候选」的写法，40 + 32 条源合起来会写
+#     出 66 行，看起来像「只去重了 8 条」，与需求完全不符。
+#   · 中继的 dialPinned 本来就按顺序尝试同一行里的多个地址，同域备用地址
+#     保留在行内不增加任何成本，只是不再占用独立行数。
+collapse_pinned() {
+  _cp_src="$1"
+  _cp_dst="$2"
+  [ -f "$_cp_src" ] || return 1
+  awk '
+    /^[[:space:]]*(#|$)/ { print; next }
+    {
+      d = $1
+      if (!(d in seen)) { seen[d] = 1; order[++n] = d }
+      for (i = 2; i <= NF; i++) acc[d] = acc[d] " " $i
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        d = order[i]
+        s = acc[d]
+        gsub(/[[:space:]]+/, " ", s)
+        sub(/^ /, "", s)
+        printf "%s %s\n", d, s
+      }
+    }
+  ' "$_cp_src" > "$_cp_dst" 2>/dev/null
+  [ -s "$_cp_dst" ]
+}
+
 # 默认模式：直接把候选表当作严格绑定表用（不测速、不选优）。
 build_relay_pinned_ips() {
   build_relay_candidates || return 1
+  _raw="$RELAY_PINNED_IPS.raw"
   _tmp="$RELAY_PINNED_IPS.tmp"
   {
     echo "# 由模块 $MODID 自动生成，请勿手改"
     echo "# 默认模式：域名 -> IP 严格绑定（中继不解析、不探测、不选优）"
-    echo "# 格式：域名 IP"
+    echo "# 格式：域名 IP [IP...]   同一域名一行，行内地址按顺序尝试"
     echo "# 来源：$(selected_sources | tr '\n' ' ')"
     echo "# 注意：同一域名的多个 IP 按顺序尝试，不做并发竞速。"
     grep -vE '^[[:space:]]*#' "$RELAY_CANDIDATES" 2>/dev/null
-  } > "$_tmp" 2>/dev/null
+  } > "$_raw" 2>/dev/null
 
   # 同域兜底地址：主源的 IP 被网络屏蔽时，按固定顺序继续试其他内置源给
   # 同一域名提供的地址（不测速、不选优）。
-  append_fallback_ips "$_tmp" > "$_tmp.fb" 2>/dev/null
-  [ -s "$_tmp.fb" ] && cat "$_tmp.fb" >> "$_tmp" 2>/dev/null
-  rm -f "$_tmp.fb" 2>/dev/null
+  append_fallback_ips "$_raw" > "$_raw.fb" 2>/dev/null
+  [ -s "$_raw.fb" ] && cat "$_raw.fb" >> "$_raw" 2>/dev/null
+  rm -f "$_raw.fb" 2>/dev/null
 
-  [ -s "$_tmp" ] || { rm -f "$_tmp"; log "严格绑定生成失败：结果为空"; return 1; }
+  if ! collapse_pinned "$_raw" "$_tmp"; then
+    rm -f "$_raw" "$_tmp"
+    log "严格绑定生成失败：结果为空"
+    return 1
+  fi
+  rm -f "$_raw" 2>/dev/null
+
   mv -f "$_tmp" "$RELAY_PINNED_IPS" 2>/dev/null || { cp -f "$_tmp" "$RELAY_PINNED_IPS"; rm -f "$_tmp"; }
   chown 0:0 "$RELAY_PINNED_IPS" 2>/dev/null
   chmod 0644 "$RELAY_PINNED_IPS" 2>/dev/null
 
   _n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | tr -d ' ')"
   [ -z "$_n" ] && _n=0
-  log "严格绑定表已生成：$_n 条"
+  _a="$(grep -vE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | awk '{ c += NF - 1 } END { print c + 0 }')"
+  log "严格绑定表已生成：$_n 个域名 / $_a 个地址"
   return 0
 }
 
@@ -379,7 +473,22 @@ run_hosts_optimize() {
 
   [ -s "$_out" ] || { rm -f "$_out" 2>/dev/null; log "优选失败：结果为空，保留原有绑定表"; return 1; }
 
-  mv -f "$_out" "$RELAY_PINNED_IPS" 2>/dev/null || { cp -f "$_out" "$RELAY_PINNED_IPS"; rm -f "$_out"; }
+  # 人工兜底池（conf/fallback_ips.prop）里的同域地址附在行内：
+  # 不占行数，只在最快的那条连不上时才会被尝试。
+  append_fallback_ips "$_out" > "$_out.fb" 2>/dev/null
+  [ -s "$_out.fb" ] && cat "$_out.fb" >> "$_out" 2>/dev/null
+  rm -f "$_out.fb" 2>/dev/null
+
+  # 压成「域名 最快IP 备用IP...」：一个域名一行。
+  if ! collapse_pinned "$_out" "$_out.collapsed"; then
+    rm -f "$_out" "$_out.collapsed" 2>/dev/null
+    log "优选失败：结果为空，保留原有绑定表"
+    return 1
+  fi
+  rm -f "$_out" 2>/dev/null
+
+  mv -f "$_out.collapsed" "$RELAY_PINNED_IPS" 2>/dev/null ||
+    { cp -f "$_out.collapsed" "$RELAY_PINNED_IPS"; rm -f "$_out.collapsed"; }
   chown 0:0 "$RELAY_PINNED_IPS" 2>/dev/null
   chmod 0644 "$RELAY_PINNED_IPS" 2>/dev/null
 
@@ -388,7 +497,8 @@ run_hosts_optimize() {
 
   _n="$(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | tr -d ' ')"
   [ -z "$_n" ] && _n=0
-  log "优选完成：绑定表 $_n 条"
+  _a="$(grep -vE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | awk '{ c += NF - 1 } END { print c + 0 }')"
+  log "优选完成：$_n 个域名 / $_a 个地址"
   return 0
 }
 
@@ -418,6 +528,25 @@ rebuild_tables() {
   return 0
 }
 
+# 快速重建：不下载、不测速，只用当前本地源文件按顺序合成严格绑定表。
+# WebUI 的「换源」「开关优选」先用它把可用状态立刻落地（几百毫秒内），
+# 耗时的下载与测速交给后台任务，完成后再完整重建一次。
+rebuild_tables_fast() {
+  sync_relay_domains || return 1
+  build_relay_pinned_ips || return 1
+  build_relay_vhost >/dev/null 2>&1
+  build_relay_allowlist >/dev/null 2>&1
+  return 0
+}
+
+# 快速生效：快速重建 + 重启中继 + 强制重挂。
+apply_fast() {
+  rebuild_tables_fast || { log "快速重建失败"; return 1; }
+  start_relay || log "警告：中继重启失败，GitHub 域名可能不可达"
+  mount_hosts force || { log "挂载失败"; return 1; }
+  return 0
+}
+
 # 重建派生表 + 挂载 + 重启中继，让当前配置完整生效。
 # 源选择变更、开关切换、下载失败后的兜底都走这里。
 apply_all() {
@@ -428,7 +557,9 @@ apply_all() {
   # start_relay 发现某个地址没起来时会自愈回退成单一 127.0.0.1，
   # 此时 build_merged 看到分组表已被移走，自然会写回 127.0.0.1。
   start_relay || log "警告：中继重启失败，GitHub 域名可能不可达"
-  mount_hosts || { log "挂载失败"; return 1; }
+  # 必须 force：合并文件是原地写入（inode 不变），
+  # 不强制重挂的话 netd 侧仍持着旧规则，表现为「换源/优选后解析没变」。
+  mount_hosts force || { log "挂载失败"; return 1; }
   return 0
 }
 

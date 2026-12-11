@@ -60,6 +60,15 @@ LOG_FILE="$LOG_DIR/update.log"
 OPTIMIZE_STAMP="$STATE_DIR/last_optimize"
 OPTIMIZE_RESULT="$STATE_DIR/optimize_result"
 
+# 后台应用任务：WebUI 里的「换源」「开关优选」只做毫秒级的配置写入 + 快速重建，
+# 耗时的下载与测速交给后台，避免 exec 同步阻塞把页面卡七八秒。
+JOB_STATE="$STATE_DIR/job.state"   # 首行：running <label> / done / failed <label>
+JOB_PID="$STATE_DIR/job.pid"
+JOB_REQ="$STATE_DIR/job.req"       # 任务运行期间又有新变更时登记，结束后自动再跑一轮
+# 中继启动时各输入文件的「指纹」（mtime:size）。中继不热加载绑定表/分组表，
+# 文件变了就必须重启，否则 hosts 指向新地址、中继却还在用旧绑定。
+RELAY_SIG="$STATE_DIR/relay.sig"
+
 SYS_HOSTS="/system/etc/hosts"
 
 mkdir -p "$HOSTS_DIR" "$STATE_DIR" "$LOG_DIR" 2>/dev/null
@@ -106,16 +115,127 @@ log_rotate() {
   fi
 }
 
+# ============================================================
+#  后台应用任务
+#
+#  ksu.exec 是同步阻塞的（管理器新建 root shell、等命令结束再回调），
+#  所以 WebUI 里凡是「下载 + 测速 + 重启中继 + 重挂」这种秒级动作，
+#  都必须放到后台去做，页面只能等毫秒级的配置写入与快速重建。
+#  进度用 state/job.state 首行表达，前端轮询 snapshot.sh 读取。
+# ============================================================
+_job_pid() {
+  _jp=""
+  { read -r _jp < "$JOB_PID"; } 2>/dev/null
+  printf '%s' "$_jp" | tr -d ' '
+}
+
+# 后台任务是否仍在跑。除了 PID 存活，还要防「刚 spawn 还没写出 PID」的竞态。
+job_running() {
+  _jr_pid="$(_job_pid)"
+  case "$_jr_pid" in
+    ''|*[!0-9]*) _jr_pid="" ;;
+  esac
+  if [ -n "$_jr_pid" ] && kill -0 "$_jr_pid" 2>/dev/null; then
+    return 0
+  fi
+  if [ -f "$JOB_STATE" ]; then
+    _jr_s=""
+    { read -r _jr_s < "$JOB_STATE"; } 2>/dev/null
+    case "$_jr_s" in
+      running*)
+        _jr_now="$(date +%s 2>/dev/null)"
+        _jr_mt="$(stat -c %Y "$JOB_STATE" 2>/dev/null)"
+        case "$_jr_now" in ''|*[!0-9]*) _jr_now=0 ;; esac
+        case "$_jr_mt" in ''|*[!0-9]*) _jr_mt=0 ;; esac
+        _jr_age=$((_jr_now - _jr_mt))
+        [ "$_jr_age" -ge 0 ] && [ "$_jr_age" -le 10 ] && return 0
+        ;;
+    esac
+  fi
+  return 1
+}
+
+job_label() {
+  _jl=""
+  { read -r _jl < "$JOB_STATE"; } 2>/dev/null
+  case "$_jl" in
+    "running "*) printf '%s' "${_jl#running }" ;;
+    *) printf '%s' "" ;;
+  esac
+}
+
+job_set() {
+  printf '%s\n' "$1" > "$JOB_STATE" 2>/dev/null
+  chown 0:0 "$JOB_STATE" 2>/dev/null
+  chmod 0644 "$JOB_STATE" 2>/dev/null
+}
+
+# 提交一个后台应用任务。
+# 返回 0 = 已启动；2 = 已有任务在运行（不是错误）；1 = 启动失败。
+spawn_apply_bg() {
+  _sp_label="$1"
+  [ -n "$_sp_label" ] || _sp_label="应用新配置"
+  if job_running; then
+    log "已有后台任务在运行（$(_job_pid)），忽略本次触发：$_sp_label"
+    return 2
+  fi
+  job_set "running $_sp_label"
+  rm -f "$JOB_PID" "$JOB_REQ" 2>/dev/null
+  # setsid：脱离当前会话，exec 的 shell 退出不会把任务带走。
+  if command -v setsid >/dev/null 2>&1; then
+    setsid sh "$GH_DIR/lib/apply_bg.sh" "$_sp_label" >/dev/null 2>&1 </dev/null &
+  else
+    nohup sh "$GH_DIR/lib/apply_bg.sh" "$_sp_label" >/dev/null 2>&1 </dev/null &
+  fi
+  log "已提交后台任务：$_sp_label"
+  return 0
+}
+
+# 提交后台任务；已有任务在跑时不阻塞调用方，只登记「结束后再跑一轮」。
+# WebUI 的换源/开关优选必须走这个 —— 同步等一轮重建会让页面冻结一秒以上。
+queue_apply_bg() {
+  _qa_label="$1"
+  spawn_apply_bg "$_qa_label"
+  _qa_rc=$?
+  if [ "$_qa_rc" = "2" ]; then
+    printf '%s\n' "$_qa_label" > "$JOB_REQ" 2>/dev/null
+    chown 0:0 "$JOB_REQ" 2>/dev/null
+    chmod 0644 "$JOB_REQ" 2>/dev/null
+    log "已有后台任务在运行，登记重跑：$_qa_label"
+  fi
+  return "$_qa_rc"
+}
+
+# 源选择缓存代次：conf_set 每写一次就自增，selected_sources 据此失效重算。
+# 换源/重建一次会反复问「当前选中哪些源」，每次都 grep 配置 + 逐个校验 ID
+# 要十几个进程，缓存后只剩第一次的开销。
+SEL_GEN=0
+
 # ---- 配置读取 ----
+# 只起一个 awk：原来是 grep + tail + sed 三个进程，
+# 一次「换源」要读几十个键，光这一项就是几百毫秒。
+# 取值语义与旧版一致：同名键取最后一个，去首尾空白，去包裹引号。
 conf_get() {
   _key="$1"
   _def="$2"
-  _val=""
-  if [ -f "$CONF_FILE" ]; then
-    _val="$(grep -E "^[[:space:]]*${_key}=" "$CONF_FILE" 2>/dev/null | tail -n 1 | sed -E "s/^[[:space:]]*${_key}=[[:space:]]*//; s/[[:space:]]*$//; s/^[\"']//; s/[\"']$//")"
-  fi
+  [ -f "$CONF_FILE" ] || { printf '%s\n' "$_def"; return 0; }
+  _val="$(awk -v k="$_key" '
+    {
+      key = $0
+      sub(/=.*$/, "", key)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+      if (key != k) next
+      v = $0
+      sub(/^[^=]*=/, "", v)
+    }
+    END {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      sub(/^["\047]/, "", v); sub(/["\047]$/, "", v)
+      print v
+    }
+  ' "$CONF_FILE" 2>/dev/null)"
   [ -z "$_val" ] && _val="$_def"
-  echo "$_val"
+  printf '%s\n' "$_val"
 }
 
 # ---- 配置写入 ----
@@ -132,6 +252,8 @@ conf_set() {
   fi
   chown 0:0 "$CONF_FILE" 2>/dev/null
   chmod 0644 "$CONF_FILE" 2>/dev/null
+  # 配置变了，源选择缓存必须失效
+  SEL_GEN=$((SEL_GEN + 1))
   [ "$(conf_get "$_k" "$_v")" = "$_v" ]
 }
 
@@ -384,6 +506,14 @@ build_merged() {
 
 # ---- 挂载 ----
 mount_hosts() {
+  # 用法：mount_hosts [force]
+  #   force = 强制重挂：换源、开关优选、更新完成后必须走这条路。
+  #   合并文件是【原地写入】（刻意保持 inode，才能让已有 bind 立即看到新内容），
+  #   所以单看 is_our_mount 永远判定「已挂好」而跳过重挂；重挂的意义在于
+  #   让 netd / 浏览器侧重新读一次规则 —— 否则会出现「文件改了、解析没变」。
+  _force=0
+  [ "$1" = "force" ] && _force=1
+
   _t="$(detect_sys_hosts)"
   [ -f "$_t" ] || { log "挂载失败：未找到系统 hosts ($_t)"; return 1; }
 
@@ -451,10 +581,20 @@ mount_hosts() {
     chcon u:object_r:system_file:s0 "$MERGED_HOSTS" 2>/dev/null
   fi
 
-  # 已经是本模块挂载且指向当前合并文件则跳过
-  if is_our_mount "$_t"; then
+  # 已经是本模块挂载且指向当前合并文件则跳过（force 时不跳过）。
+  if [ "$_force" != "1" ] && is_our_mount "$_t"; then
     log "本模块已挂载，无需重复挂载"
     return 0
+  fi
+
+  # 强制重挂：先卸掉【自己的】旧 bind，再走下面的挂载流程。
+  # 不先卸会进入「目标已被挂载」的接管分支，CONFLICT_TAKEOVER=0 时直接失败。
+  if [ "$_force" = "1" ] && is_our_mount "$_t"; then
+    _fg=0
+    while [ "$_fg" -lt 5 ] && is_our_mount "$_t"; do
+      _fg=$((_fg + 1))
+      umount "$_t" 2>/dev/null || umount -l "$_t" 2>/dev/null || break
+    done
   fi
 
   # 目标已被挂载（其他模块，或本模块的旧 inode 残留）

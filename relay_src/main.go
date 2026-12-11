@@ -335,7 +335,9 @@ func (p *PinnedIPs) Len() int {
 	return len(p.byDomain)
 }
 
-// loadPinnedFile reads "domain IP" lines, ignoring blanks and # comments.
+// loadPinnedFile reads "domain IP [IP...]" lines, ignoring blanks and # comments.
+// 一行可以带多个地址：优选结果写成「域名 最快IP 备用IP...」，一个域名一行，
+// 中继按顺序尝试（最快的那条排在最前）。
 func loadPinnedFile(path string) (*PinnedIPs, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -354,7 +356,9 @@ func loadPinnedFile(path string) (*PinnedIPs, error) {
 		if len(fields) < 2 {
 			continue
 		}
-		pinned.Add(fields[0], fields[1])
+		for _, ip := range fields[1:] {
+			pinned.Add(fields[0], ip)
+		}
 	}
 	return pinned, nil
 }

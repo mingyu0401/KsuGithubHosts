@@ -88,6 +88,11 @@ set_perm "$MODPATH/lib/relay.sh" 0 0 0755
 set_perm "$MODPATH/lib/sources.sh" 0 0 0755
 set_perm "$MODPATH/lib/coexist.sh" 0 0 0755
 set_perm "$MODPATH/bin/access_relay" 0 0 0755
+# lib 下所有脚本都要可执行（新增的 lib/apply_bg.sh 会由这里自动覆盖，
+# 避免「新加脚本忘了 chmod → 后台任务静默失败」）
+for _l in "$MODPATH"/lib/*.sh; do
+  [ -f "$_l" ] && set_perm "$_l" 0 0 0755
+done
 # WebUI 采集与操作脚本需可执行（由 ksu.exec 以 sh 调用，权限给足更稳妥）
 for _w in "$MODPATH"/webroot/*.sh; do
   [ -f "$_w" ] && set_perm "$_w" 0 0 0755

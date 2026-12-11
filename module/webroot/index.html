@@ -100,6 +100,18 @@ h1 { font-size: 17px; font-weight: 500; margin: 0; }
 .bar i { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
 .bar.warn i { background: var(--warn); }
 
+/* 后台任务条：换源/开关优选后，下载与测速在后台跑，这里显示进度 */
+.jobbar {
+  display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--accent);
+  background: var(--accent-bg); border-radius: 8px; padding: 7px 10px; margin-bottom: 8px;
+}
+.jobbar .spin {
+  width: 11px; height: 11px; flex: none; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent;
+  animation: jspin .7s linear infinite;
+}
+@keyframes jspin { to { transform: rotate(360deg); } }
+
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 button.btn {
   flex: 1; min-width: 110px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
@@ -278,6 +290,9 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
       <span class="badge info" id="src-badge"><span class="dot"></span><span id="src-text">—</span></span>
     </div>
     <div class="note" id="src-mode-note" style="margin-top:0;margin-bottom:6px"></div>
+    <div class="jobbar" id="job-strip" style="display:none">
+      <span class="spin"></span><span id="job-text">正在后台应用…</span>
+    </div>
     <div id="src-list"><div class="empty">加载中…</div></div>
     <div class="note" id="src-note"></div>
   </div>
@@ -412,6 +427,7 @@ async function loadSnapshot() {
     lastSources = data.sources || null;
     if (lastStatus) renderStatus(lastStatus);
     if (lastSources) renderSources(lastSources);
+    renderJob(lastStatus && lastStatus.job);
     box.innerHTML = "";
     const t2 = (performance.now ? performance.now() : 0);
     if (!perfLogged) {
@@ -430,6 +446,52 @@ async function loadSnapshot() {
 /* 兼容旧调用点 */
 function loadStatus() { return loadSnapshot(); }
 function loadSources() { return loadSnapshot(); }
+
+/* ---------- 后台任务进度 ---------- */
+/* 换源 / 开关优选只做毫秒级的配置写入与快速重建，下载和测速在后台跑。
+   exec 是同步阻塞的，所以不能在这里等；改为轮询 snapshot.sh 的 job 字段。 */
+let jobTimer = null;
+let jobWasRunning = false;
+
+function scheduleJobPoll() {
+  if (jobTimer) return;
+  jobTimer = setInterval(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    loadSnapshot();
+  }, 2000);
+}
+
+function stopJobPoll() {
+  if (jobTimer) { clearInterval(jobTimer); jobTimer = null; }
+}
+
+function renderJob(j) {
+  const strip = $("job-strip");
+  const running = !!(j && j.running);
+
+  if (running) {
+    jobWasRunning = true;
+    if (strip) strip.style.display = "flex";
+    setText("job-text", (j.label || "正在应用新配置") + " … 完成后自动刷新");
+    scheduleJobPoll();
+    return;
+  }
+
+  stopJobPoll();
+  if (strip) strip.style.display = "none";
+
+  /* 任务刚结束：把结果写到源卡片并提示刷新完成
+     （绑定表、规则数、hosts 都可能已经变了）。 */
+  if (jobWasRunning) {
+    jobWasRunning = false;
+    const note = $("src-note");
+    if (note) {
+      note.textContent = (j && j.state === "failed")
+        ? "后台应用失败，详见模块日志"
+        : "已应用完成" + (j && j.label ? "（" + j.label + "）" : "");
+    }
+  }
+}
 
 function renderStatus(d) {
   setText("ver", d.version || "—");
@@ -533,7 +595,7 @@ function renderStatus(d) {
   setText("r-pid", r.pid ? "PID " + r.pid : "—");
   setText("r-listen", r.listening > 0 ? "已监听" : "未监听");
   setText("r-allow", Number(r.allowlist) + " / " + Number(r.domains) + " 个域名");
-  setText("r-pinned", Number(r.pinnedDomains || 0) + " 个域名 / " + Number(r.pinned || 0) + " 条绑定");
+  setText("r-pinned", Number(r.pinnedDomains || 0) + " 个域名 / " + Number(r.pinnedIps || 0) + " 个地址");
 
   /* hosts 优选模式（实验性） */
   const o = d.optimize || {};
@@ -541,7 +603,7 @@ function renderStatus(d) {
   const swOpt = $("sw-opt");
   if (swOpt) swOpt.checked = optOn;
   setText("o-last", o.last || "从未");
-  setText("o-count", Number(o.candidates || 0) + " 条候选 / " + Number(r.pinned || 0) + " 条绑定");
+  setText("o-count", Number(o.candidates || 0) + " 条候选 / " + Number(r.pinnedDomains || 0) + " 个域名生效");
 
   const oNote = $("o-note");
   if (oNote) {
@@ -647,8 +709,16 @@ async function onPickChanged() {
   }
   if (!ids.length) { await loadSnapshot(); return; }
 
+  /* 先按用户勾选的结果本地渲染一次：脚本只做配置写入 + 快速重建，
+     真正耗时的下载与优选在后台，界面不该等它。 */
+  if (lastSources) {
+    lastSources.selected = ids.slice();
+    (lastSources.list || []).forEach(s => { s.selected = ids.indexOf(s.id) >= 0 ? 1 : 0; });
+    renderSources(lastSources);
+  }
+
   const note = $("src-note");
-  note.textContent = "正在应用并重启中继…";
+  note.textContent = "正在应用选择…";
   setSourcesBusy(true);
   try {
     const r = await sh(WEB + "/select_source.sh " + ids.map(shq).join(" "));
@@ -666,8 +736,8 @@ async function toggleOptimize(on) {
   const note = $("o-note");
   if (sw) sw.disabled = true;
   note.textContent = on
-    ? "正在开启优选并实测各候选 IP，可能需要十几秒…"
-    : "正在回到默认模式…";
+    ? "正在开启优选：先按源顺序生效，后台再实测各候选 IP…"
+    : "正在回到默认模式：收敛为单源并重建严格绑定…";
   try {
     const r = await sh(WEB + "/toggle_optimize.sh " + (on ? 1 : 0));
     const out = (r.stdout || "").trim();
@@ -820,7 +890,7 @@ $("btn-refresh").addEventListener("click", () => {
   $("act-note").textContent = "";
   loadSnapshot();
 });
-$("btn-update").addEventListener("click", () => runAction("更新", MOD + "/action.sh", "act-note"));
+$("btn-update").addEventListener("click", () => runAction("更新", WEB + "/update_async.sh", "act-note"));
 $("btn-remount").addEventListener("click", () => runAction("重新挂载", MOD + "/apply_now.sh", "act-note"));
 $("f-relay").addEventListener("change", () => { if (lastAccess) renderAccess(lastAccess); });
 $("f-limit").addEventListener("change", () => { if (lastAccess) renderAccess(lastAccess); });
