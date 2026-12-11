@@ -37,21 +37,40 @@ migrate_legacy_sources() {
 source_ids() {
   [ -f "$SOURCES_FILE" ] || return 1
   grep -vE '^[[:space:]]*(#|$)' "$SOURCES_FILE" 2>/dev/null |
-    awk -F'|' '{ gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); if ($1 != "") print $1 }'
+    cut -d'|' -f1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$'
 }
 
 # 取某个源的整行注册信息。
+# 用「锚定 ID 的 grep」而不是 awk 比较，少一次解析且更直接。
 source_line() {
   [ -n "$1" ] || return 1
   [ -f "$SOURCES_FILE" ] || return 1
-  grep -vE '^[[:space:]]*(#|$)' "$SOURCES_FILE" 2>/dev/null |
-    awk -F'|' -v id="$1" '{ gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); if ($1 == id) { print; exit } }'
+  grep -m1 -E "^[[:space:]]*$1[[:space:]]*\|" "$SOURCES_FILE" 2>/dev/null
 }
 
+# 取某个源的第 N 个字段。
+# 注意：这里刻意用 cut 的【字面量字段号】，不再用 awk -v n=4 的 `$n` 间接取字段。
+# 实测出现过 3 次「[github520] 注册表里没有 URL，跳过」——同一份注册表、
+# 同一个脚本，前一秒能取到 URL，后一秒取到空。间接取字段这类写法一旦在
+# 某个环境下取不到值，就会让整次更新被静默跳过，代价太大，不冒这个险。
 source_field() {
-  _l="$(source_line "$1")"
-  [ -n "$_l" ] || return 1
-  echo "$_l" | awk -F'|' -v n="$2" '{ gsub(/^[[:space:]]+|[[:space:]]+$/, "", $n); print $n }'
+  _sf_line="$(source_line "$1")" || return 1
+  [ -n "$_sf_line" ] || return 1
+  case "$2" in
+    1) _sf_v="$(printf '%s\n' "$_sf_line" | cut -d'|' -f1)" ;;
+    2) _sf_v="$(printf '%s\n' "$_sf_line" | cut -d'|' -f2)" ;;
+    3) _sf_v="$(printf '%s\n' "$_sf_line" | cut -d'|' -f3)" ;;
+    4) _sf_v="$(printf '%s\n' "$_sf_line" | cut -d'|' -f4)" ;;
+    5) _sf_v="$(printf '%s\n' "$_sf_line" | cut -d'|' -f5)" ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$_sf_v" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+# 某个源的字段数（诊断用）
+source_field_count() {
+  _sfc_line="$(source_line "$1")" || { echo 0; return 1; }
+  printf '%s\n' "$_sfc_line" | awk -F'|' '{ print NF }'
 }
 
 source_name()   { source_field "$1" 2; }

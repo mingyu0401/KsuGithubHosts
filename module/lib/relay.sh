@@ -52,18 +52,60 @@ build_relay_allowlist() {
 # 而真正在服务的可能是另一个更早启动、参数已经过期的实例。
 # 实测踩过这个坑：PID 文件写的是已崩溃的新进程，实际服务的是
 # 一个只有 -allowlist 的残缺旧实例，配置却显示「非优选已开启」。
+#
+# 性能：第一道筛选用 shell 内建的 read 读 /proc/<pid>/comm（不起子进程）。
+# 旧写法对每个 /proc 条目做一次 readlink，三百多个进程时要 120~150ms，
+# 而 WebUI 每次打开都要跑一遍，是首屏卡顿的主要来源之一。
+# 命中 comm 的再用 readlink 复核 exe，避免 comm 被伪造。
 relay_pids() {
+  _rp_found=""
   for _pd in /proc/[0-9]*; do
     _p="${_pd#/proc/}"
     [ "$_p" = "$$" ] && continue
+    _comm=""
+    { read -r _comm < "$_pd/comm"; } 2>/dev/null
+    [ "$_comm" = "access_relay" ] || continue
     case "$(readlink "$_pd/exe" 2>/dev/null)" in
-      *access_relay*) echo "$_p" ;;
+      *access_relay*) _rp_found="$_rp_found $_p" ;;
     esac
   done
+
+  # 兜底：若 comm 被隐藏（个别内核对跨域进程不开放），退回逐个 readlink。
+  # 绝不能因为快速路径失效就判定「中继没在跑」—— 那会导致误杀/误启动。
+  if [ -z "$_rp_found" ]; then
+    for _pd in /proc/[0-9]*; do
+      _p="${_pd#/proc/}"
+      [ "$_p" = "$$" ] && continue
+      case "$(readlink "$_pd/exe" 2>/dev/null)" in
+        *access_relay*) _rp_found="$_rp_found $_p" ;;
+      esac
+    done
+  fi
+
+  for _p in $_rp_found; do echo "$_p"; done
+}
+
+# ---- 快速探测当前中继 PID（只读状态用）----
+# 全表扫描 /proc 在三百多个进程的设备上要 40~90ms，而 WebUI 每次打开
+# 都要读一次状态。这里先信 PID 文件并验证 exe，命中就直接返回；
+# 只有 PID 文件失效（崩溃残留、被清空）时才退回全表扫描 —— 也就是
+# relay_pids 的慢路径，那种情况本来就该慢，因为它要找出孤儿实例。
+relay_probe_pid() {
+  _rpp=""
+  { read -r _rpp < "$RELAY_PID"; } 2>/dev/null
+  case "$_rpp" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  case "$(readlink "/proc/$_rpp/exe" 2>/dev/null)" in
+    *access_relay*) printf '%s\n' "$_rpp"; return 0 ;;
+  esac
+  return 1
 }
 
 # ---- 中继是否在运行 ----
 relay_alive() {
+  _found="$(relay_probe_pid 2>/dev/null)"
+  [ -n "$_found" ] && return 0
   _found="$(relay_pids)"
   [ -n "$_found" ]
 }

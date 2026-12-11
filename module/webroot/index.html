@@ -389,26 +389,47 @@ function setBadge(id, textId, cls, text) {
   setText(textId, text);
 }
 
-/* ---------- 状态 ---------- */
+/* ---------- 状态 + 源列表：一次 exec 全拿到 ---------- */
+/* 管理器对 ksu.exec 是「原生方法里同步等 shell 结束」的，
+   每次 exec 都有固定开销。首屏只发一个请求，别再发两个。 */
 let lastStatus = null;
+let lastSources = null;
+let perfLogged = false;
+const jsStart = (typeof performance !== "undefined" && performance.now) ? performance.now() : 0;
 
-async function loadStatus() {
+async function loadSnapshot() {
   const box = $("errbox");
-  box.innerHTML = "";
+  const t0 = (performance.now ? performance.now() : 0);
   try {
-    const r = await sh(WEB + "/status.sh");
-    if (r.errno !== 0 && !r.stdout.trim()) {
-      throw new Error(r.stderr.trim() || "采集失败 (errno " + r.errno + ")");
+    const r = await sh(WEB + "/snapshot.sh");
+    const t1 = (performance.now ? performance.now() : 0);
+    const txt = (r.stdout || "").trim();
+    if (r.errno !== 0 && !txt) {
+      throw new Error((r.stderr || "").trim() || "采集失败 (errno " + r.errno + ")");
     }
-    const txt = r.stdout.trim();
-    const start = txt.indexOf("{");
-    const data = JSON.parse(txt.slice(start));
-    lastStatus = data;
-    renderStatus(data);
+    const data = JSON.parse(txt.slice(txt.indexOf("{")));
+    lastStatus = data.status || null;
+    lastSources = data.sources || null;
+    if (lastStatus) renderStatus(lastStatus);
+    if (lastSources) renderSources(lastSources);
+    box.innerHTML = "";
+    const t2 = (performance.now ? performance.now() : 0);
+    if (!perfLogged) {
+      perfLogged = true;
+      /* 记一行耗时分解：js=页面导航到脚本执行 / exec=exec 往返
+         gen=设备侧采集 / render=解析+渲染。exec-gen 就是桥接开销。 */
+      const line = "js=" + Math.round(jsStart) + "ms exec=" + Math.round(t1 - t0) +
+        "ms gen=" + Number(data.genMs || 0) + "ms render=" + Math.round(t2 - t1) + "ms";
+      exec("sh " + WEB + "/perf.sh " + shq(line), {}).catch(() => {});
+    }
   } catch (e) {
     box.innerHTML = '<div class="err-box">状态采集失败：' + escapeHtml(String(e.message || e)) + "</div>";
   }
 }
+
+/* 兼容旧调用点 */
+function loadStatus() { return loadSnapshot(); }
+function loadSources() { return loadSnapshot(); }
 
 function renderStatus(d) {
   setText("ver", d.version || "—");
@@ -556,24 +577,10 @@ function renderStatus(d) {
 }
 
 /* ---------- 源列表 ---------- */
-let lastSources = null;
 
 // 单引号包裹，交给 sh 执行。配合输入校验（拒绝 ' " ` $ |）使用。
 function shq(s) {
   return "'" + String(s).replace(/'/g, "'\\''") + "'";
-}
-
-async function loadSources() {
-  const box = $("src-list");
-  try {
-    const r = await sh(WEB + "/sources.sh");
-    const txt = (r.stdout || "").trim();
-    const data = JSON.parse(txt.slice(txt.indexOf("{")));
-    lastSources = data;
-    renderSources(data);
-  } catch (e) {
-    box.innerHTML = '<div class="empty">读取失败：' + escapeHtml(String(e.message || e)) + "</div>";
-  }
 }
 
 function renderSources(d) {
@@ -638,7 +645,7 @@ async function onPickChanged() {
       ids = keep ? [keep] : [];
     }
   }
-  if (!ids.length) { await loadSources(); return; }
+  if (!ids.length) { await loadSnapshot(); return; }
 
   const note = $("src-note");
   note.textContent = "正在应用并重启中继…";
@@ -651,8 +658,7 @@ async function onPickChanged() {
     note.textContent = "切换失败：" + String(e.message || e);
   }
   setSourcesBusy(false);
-  await loadStatus();
-  await loadSources();
+  await loadSnapshot();
 }
 
 async function toggleOptimize(on) {
@@ -676,8 +682,7 @@ async function toggleOptimize(on) {
     if (sw) sw.checked = !on;
   }
   if (sw) sw.disabled = false;
-  await loadStatus();
-  await loadSources();
+  await loadSnapshot();
 }
 
 async function addSource() {
@@ -708,7 +713,7 @@ async function addSource() {
     note.textContent = "添加失败：" + String(e.message || e);
   }
   setSourcesBusy(false);
-  await loadSources();
+  await loadSnapshot();
 }
 
 async function delSource(id) {
@@ -723,8 +728,7 @@ async function delSource(id) {
     note.textContent = "删除失败：" + String(e.message || e);
   }
   setSourcesBusy(false);
-  await loadStatus();
-  await loadSources();
+  await loadSnapshot();
 }
 
 /* ---------- 访问日志 ---------- */
@@ -793,8 +797,7 @@ async function runAction(label, script, noteId) {
   } catch (e) {
     note.textContent = label + "失败：" + String(e.message || e);
   }
-  await loadStatus();
-  await loadSources();
+  await loadSnapshot();
 }
 
 function escapeHtml(s) {
@@ -815,8 +818,7 @@ document.querySelectorAll(".tab").forEach(t => {
 
 $("btn-refresh").addEventListener("click", () => {
   $("act-note").textContent = "";
-  loadStatus();
-  loadSources();
+  loadSnapshot();
 });
 $("btn-update").addEventListener("click", () => runAction("更新", MOD + "/action.sh", "act-note"));
 $("btn-remount").addEventListener("click", () => runAction("重新挂载", MOD + "/apply_now.sh", "act-note"));
@@ -828,8 +830,7 @@ $("sw-opt").addEventListener("change", e => toggleOptimize(e.target.checked));
 $("btn-add").addEventListener("click", addSource);
 $("add-url").addEventListener("keydown", e => { if (e.key === "Enter") addSource(); });
 
-loadStatus();
-loadSources();
+loadSnapshot();
 </script>
 </body>
 </html>

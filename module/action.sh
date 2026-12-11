@@ -1,7 +1,11 @@
 #!/system/bin/sh
 # ============================================================
-#  action：KernelSU 管理器「操作」按钮 / 手动执行入口
+#  action.sh：KernelSU 管理器「运行」按钮 / 手动执行入口
 #  立即更新一次并显示状态（手动更新会触发一次 hosts 优选）
+#
+#  注意：这里只显示【本次运行】产生的日志行。
+#  以前直接 tail 日志尾部，会把上一轮的历史失败信息一起打出来，
+#  看起来像是本次被「跳过」，实际上本次可能已经成功更新了。
 # ============================================================
 
 MODDIR=${0%/*}
@@ -32,6 +36,12 @@ if [ "$(conf_get HOSTS_OPTIMIZE 0)" = "1" ]; then
   echo "[上次优选] $([ -f "$OPTIMIZE_STAMP" ] && cat "$OPTIMIZE_STAMP" 2>/dev/null || echo 从未)"
 fi
 echo "[更新间隔] 每 $(conf_get UPDATE_INTERVAL_HOURS 2) 小时（$(conf_get UPDATE_ENABLE 1) = 启用）"
+
+# 记录起始行号，用于只显示本次新增的日志
+_log_from=0
+[ -f "$LOG_FILE" ] && _log_from="$(wc -l < "$LOG_FILE" 2>/dev/null | tr -d ' ')"
+case "$_log_from" in ''|*[!0-9]*) _log_from=0 ;; esac
+
 echo ""
 echo "正在更新..."
 echo ""
@@ -44,12 +54,16 @@ if sh "$MODDIR/lib/update.sh"; then
   done
   echo "[绑定] $(grep -cvE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | tr -d ' ') 条域名->IP"
   echo "[来源] $(last_source_text)"
+  _rc=0
 else
   echo ""
-  echo "[失败] 所有下载源均不可用，已保留本地既有规则"
+  echo "[失败] 没有任何可用数据，已保留本地既有规则"
   echo "       详见日志：$LOG_FILE"
+  _rc=1
 fi
 
 echo ""
-echo "最近日志："
-tail -n 12 "$LOG_FILE" 2>/dev/null
+echo "本次运行日志："
+tail -n +$((_log_from + 1)) "$LOG_FILE" 2>/dev/null | tail -n 40
+echo ""
+exit $_rc

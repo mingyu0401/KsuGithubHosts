@@ -1,0 +1,367 @@
+#!/system/bin/sh
+# ============================================================
+#  WebUI 数据采集（status.sh / sources.sh / snapshot.sh 共用）
+#
+#  设计原则：WebUI 一打开就要出数，不能逐个字段 fork 子进程。
+#    · 一次 awk 读多个文件，代替「一项一个 grep」
+#    · 用 shell 内建 read 读小文件，代替 cat
+#    · 一次 awk 取多个配置键，代替多次 conf_get
+#    · 只读路径上绝不写配置（旧版 sources.sh 每次加载都跑
+#      enforce_source_selection，会 sed -i 重写 config.prop，
+#      纯属无谓写盘 + 拖慢首屏）
+#
+# 输出约定：emit_*_body 只输出对象【内部】字段，
+# 由调用方拼上外层 {} —— 这样 snapshot.sh 可以把两份塞进一个对象。
+# ============================================================
+
+MODID="github_hosts_boost"
+for _c in "/data/adb/modules/$MODID" "/data/adb/modules_update/$MODID"; do
+  [ -f "$_c/module.prop" ] && { MODDIR="$_c"; break; }
+done
+[ -z "$MODDIR" ] && MODDIR="${0%/*}/.."
+
+. "$MODDIR/lib/common.sh" 2>/dev/null
+
+SYS="/system/etc/hosts"
+
+# ---- 只允许纯数字，避免 JSON 语法错误 ----
+_num() {
+  case "$1" in
+    ''|*[!0-9]*) echo 0 ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# ---- 允许负数（hoursAgo 用 -1 表示「没有记录」）----
+_nums() {
+  case "$1" in
+    -[0-9]*) case "${1#-}" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac ;;
+    ''|*[!0-9]*) echo 0 ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# ---- 自由文本：去掉引号/反斜杠/NUL，换行制表改空格 ----
+# 比「sed + tr」每次两个子进程便宜，且足够满足 JSON 字符串要求。
+_esc() {
+  printf '%s' "$1" | tr -d '"\\\000' | tr '\n\r\t' '   '
+}
+
+# ---- 一次读多个配置键 ----
+# 用法：_conf_multi 键1 默认1 键2 默认2 键3 默认3 -> 输出三个值（空格分隔）
+_conf_multi() {
+  awk -F= -v k1="$1" -v d1="$2" -v k2="$3" -v d2="$4" -v k3="$5" -v d3="$6" '
+    {
+      key = $1
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+      if (key == k1) v1 = $2
+      else if (key == k2) v2 = $2
+      else if (key == k3) v3 = $2
+    }
+    END {
+      if (v1 == "") v1 = d1
+      if (v2 == "") v2 = d2
+      if (v3 == "") v3 = d3
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v2)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v3)
+      gsub(/["\047]/, "", v1); gsub(/["\047]/, "", v2); gsub(/["\047]/, "", v3)
+      printf "%s %s %s\n", v1, v2, v3
+    }
+  ' "$CONF_FILE" 2>/dev/null
+}
+
+# ---- 读一个小文件里的单行值（内建 read，不起子进程）----
+_read_one() {
+  _ro_v=""
+  { read -r _ro_v < "$1"; } 2>/dev/null
+  printf '%s' "$_ro_v"
+}
+
+# ============================================================
+#  状态采集
+# ============================================================
+collect_status() {
+  # ---- 1. 挂载状态 ----
+  # 一次读 /proc/self/mountinfo，同时拿到：
+  #   f1 = /system/etc/hosts 是否被挂载（1/0）
+  #   f2 = merged_hosts 路径上是否有外来 bind（1/0）
+  #   src = hosts 的 bind 来源（第 4 字段 root 就是被绑定文件的路径）
+  set -- $(awk -v t1="$SYS" -v t2="$MERGED_HOSTS" '
+    {
+      if ($5 == t1) { f1 = 1; s = $4 }
+      if ($5 == t2) f2 = 1
+    }
+    END { printf "%d %d %s\n", f1 + 0, f2 + 0, (s == "" ? "-" : s) }
+  ' /proc/self/mountinfo 2>/dev/null)
+
+  _mounted="${1:-0}"
+  foreign_bind="${2:-0}"
+  effective_src="$3"
+  [ "$effective_src" = "-" ] && effective_src=""
+
+  # 是否本模块挂载：用 设备号:inode 比对（bind 后两者相同），一次 stat 取两个
+  set -- $(stat -c '%d:%i' "$SYS" "$MERGED_HOSTS" 2>/dev/null)
+  if [ -n "$1" ] && [ -n "$2" ] && [ "$1" = "$2" ]; then
+    mount_state="ours"
+    mount_text="已生效（本模块挂载）"
+  elif [ "$_mounted" = "1" ]; then
+    mount_state="other"
+    mount_text="被其他模块占用"
+  else
+    mount_state="none"
+    mount_text="未挂载"
+  fi
+
+  # ---- 2. 生效规则统计（一次 awk 拿条数与中继条数）----
+  set -- $(awk '
+    /^[[:space:]]*(#|$)/ { next }
+    { t++; if ($1 == "127.0.0.1") r++ }
+    END { printf "%d %d\n", t + 0, r + 0 }
+  ' "$SYS" 2>/dev/null)
+  eff_total="${1:-0}"
+  eff_relay="${2:-0}"
+  eff_bytes="$(_num "$(wc -c < "$SYS" 2>/dev/null | tr -d ' ')")"
+  eff_nonzero="$(_num "$(tr -d '\000' < "$SYS" 2>/dev/null | wc -c | tr -d ' ')")"
+
+  # ---- 3. 合并文件健康度 ----
+  if [ -f "$MERGED_HOSTS" ]; then
+    set -- $(awk '
+      /^[[:space:]]*(#|$)/ { next }
+      { t++ }
+      END { printf "%d\n", t + 0 }
+    ' "$MERGED_HOSTS" 2>/dev/null)
+    merged_total="${1:-0}"
+    merged_bytes="$(_num "$(wc -c < "$MERGED_HOSTS" 2>/dev/null | tr -d ' ')")"
+    merged_nonzero="$(_num "$(tr -d '\000' < "$MERGED_HOSTS" 2>/dev/null | wc -c | tr -d ' ')")"
+
+    _ctx="$(ls -Z "$MERGED_HOSTS" 2>/dev/null)"
+    case "$_ctx" in
+      *system_file*) merged_ctx_ok=1 ;;
+      *) merged_ctx_ok=0 ;;
+    esac
+  else
+    merged_total=0
+    merged_bytes=0
+    merged_nonzero=0
+    merged_ctx_ok=0
+  fi
+
+  # ---- 4. 共存信息 ----
+  other_mod="$(detect_other_hosts_module 2>/dev/null)"
+  [ -z "$other_mod" ] && other_mod=""
+  if [ -n "$other_mod" ]; then
+    other_src="$(find_other_source "$other_mod" 2>/dev/null)"
+    [ -z "$other_src" ] && other_src=""
+    other_rules=0
+    if [ -n "$other_src" ]; then
+      other_rules="$(_num "$(grep -cvE '^[[:space:]]*(#|$)' "$other_src" 2>/dev/null | tr -d ' ')")"
+    fi
+    _co_min="$(_num "$(conf_get COEXIST_MIN_RULES 1000)")"
+    if [ "$other_rules" -ge "$_co_min" ] 2>/dev/null && [ "$_co_min" -gt 0 ]; then
+      other_effective=1
+    else
+      other_effective=0
+    fi
+  else
+    other_effective=0
+    other_src=""
+    other_rules=0
+  fi
+
+  # ---- 5. 中继状态（必须读运行中进程的真实参数，不能只信配置文件）----
+  relay_pid="$(relay_probe_pid 2>/dev/null)"
+  if [ -z "$relay_pid" ]; then
+    # PID 文件失效时才扫全表（可能有好几个孤儿实例，需要都找出来）
+    relay_pid="$(relay_pids | head -n 1)"
+  fi
+  if [ -n "$relay_pid" ]; then
+    relay_state="running"
+    _cmd="$(relay_cmdline "$relay_pid")"
+    case "$_cmd" in
+      *"-pinned $RELAY_PINNED_IPS"*) relay_live_mode="pinned" ;;
+      *-pinned*) relay_live_mode="stale" ;;
+      *) relay_live_mode="unbound" ;;
+    esac
+  else
+    relay_state="stopped"
+    relay_pid=""
+    relay_live_mode="none"
+  fi
+
+  # 监听判断：直接读 /proc/net/tcp{,6} 找 LISTEN 状态，比 netstat 快且不依赖工具
+  relay_listen=0
+  _hexport="$(printf '%04X' 443)"
+  if awk -v hp=":$_hexport" \
+      '$4 == "0A" && $2 ~ hp "$" { f = 1; exit } END { exit !f }' \
+      /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+    relay_listen=1
+  fi
+
+  # ---- 6. 各清单条数（一次 awk 读全部文件）----
+  allow_n=0; domain_n=0; pinned_n=0; deny_n=0; cand_n=0; pinned_domains=0
+  _files=""
+  for _f in "$RELAY_ALLOWLIST" "$RELAY_DOMAINS" "$RELAY_PINNED_IPS" "$RELAY_DENY_IPS" "$RELAY_CANDIDATES"; do
+    [ -f "$_f" ] && _files="$_files $_f"
+  done
+  if [ -n "$_files" ]; then
+    set -- $(awk -v A="$RELAY_ALLOWLIST" -v D="$RELAY_DOMAINS" -v P="$RELAY_PINNED_IPS" \
+                 -v Y="$RELAY_DENY_IPS" -v C="$RELAY_CANDIDATES" '
+      FNR == 1 { cnt[FILENAME] = 0 }
+      /^[[:space:]]*(#|$)/ { next }
+      {
+        cnt[FILENAME]++
+        if (FILENAME == P) dom[$1] = 1
+      }
+      END {
+        pd = 0; for (k in dom) pd++
+        printf "%d %d %d %d %d %d\n", cnt[A] + 0, cnt[D] + 0, cnt[P] + 0, cnt[Y] + 0, cnt[C] + 0, pd
+      }
+    ' $_files 2>/dev/null)
+    allow_n="${1:-0}"; domain_n="${2:-0}"; pinned_n="${3:-0}"
+    deny_n="${4:-0}"; cand_n="${5:-0}"; pinned_domains="${6:-0}"
+  fi
+
+  # ---- 7. 配置：一次取三个键 ----
+  set -- $(_conf_multi HOSTS_OPTIMIZE 0 UPDATE_ENABLE 1 UPDATE_INTERVAL_HOURS 2)
+  opt_on="$(_num "${1:-0}")"
+  upd_enable="$(_num "${2:-1}")"
+  upd_hours="$(_num "${3:-2}")"
+
+  # ---- 8. 优选信息 ----
+  opt_last="从未"
+  [ -f "$OPTIMIZE_STAMP" ] && opt_last="$(_read_one "$OPTIMIZE_STAMP")"
+  [ -z "$opt_last" ] && opt_last="从未"
+  opt_result=""
+  [ -f "$OPTIMIZE_RESULT" ] && opt_result="$(_read_one "$OPTIMIZE_RESULT")"
+
+  # ---- 9. 更新信息 ----
+  last_update="从未更新"
+  [ -f "$STAMP_FILE" ] && last_update="$(_read_one "$STAMP_FILE")"
+  [ -z "$last_update" ] && last_update="从未更新"
+
+  last_source="-"
+  [ -f "$SOURCE_FILE" ] && last_source="$(_read_one "$SOURCE_FILE")"
+  [ -z "$last_source" ] && last_source="-"
+
+  upd_ago="$(hours_since_update 2>/dev/null)"
+  [ -z "$upd_ago" ] && upd_ago=-1
+
+  # ---- 10. 版本 ----
+  mod_version=""
+  [ -f "$MODDIR/module.prop" ] && mod_version="$(_read_one_ver "$MODDIR/module.prop")"
+}
+
+# module.prop 里 version 不在首行，单独按 key 取
+_read_one_ver() {
+  [ -f "$1" ] || return 1
+  grep -m1 '^version=' "$1" 2>/dev/null | cut -d= -f2-
+}
+
+emit_status_body() {
+  cat <<EOF
+  "version": "$(_esc "$mod_version")",
+  "mount": {
+    "state": "$mount_state",
+    "text": "$(_esc "$mount_text")",
+    "source": "$(_esc "$effective_src")"
+  },
+  "effective": {
+    "rules": $(_num "$eff_total"),
+    "relay": $(_num "$eff_relay"),
+    "bytes": $(_num "$eff_bytes"),
+    "nonzero": $(_num "$eff_nonzero")
+  },
+  "merged": {
+    "rules": $(_num "$merged_total"),
+    "bytes": $(_num "$merged_bytes"),
+    "nonzero": $(_num "$merged_nonzero"),
+    "ctxOk": $(_num "$merged_ctx_ok"),
+    "foreignBind": $(_num "$foreign_bind")
+  },
+  "coexist": {
+    "module": "$(_esc "$other_mod")",
+    "effective": $(_num "$other_effective"),
+    "source": "$(_esc "$other_src")",
+    "rules": $(_num "$other_rules")
+  },
+  "relay": {
+    "state": "$relay_state",
+    "pid": "$(_esc "$relay_pid")",
+    "liveMode": "$relay_live_mode",
+    "listening": $(_num "$relay_listen"),
+    "allowlist": $(_num "$allow_n"),
+    "domains": $(_num "$domain_n"),
+    "pinned": $(_num "$pinned_n"),
+    "pinnedDomains": $(_num "$pinned_domains"),
+    "deny": $(_num "$deny_n")
+  },
+  "optimize": {
+    "enabled": $(_num "$opt_on"),
+    "last": "$(_esc "$opt_last")",
+    "result": "$(_esc "$opt_result")",
+    "candidates": $(_num "$cand_n")
+  },
+  "update": {
+    "last": "$(_esc "$last_update")",
+    "source": "$(_esc "$last_source")",
+    "enabled": $(_num "$upd_enable"),
+    "intervalHours": $(_num "$upd_hours"),
+    "hoursAgo": $(_nums "$upd_ago")
+  }
+EOF
+}
+
+# ============================================================
+#  源列表采集（只读，不做 enforce —— 那是写操作，不该在加载时做）
+# ============================================================
+collect_sources() {
+  migrate_legacy_sources >/dev/null 2>&1
+
+  set -- $(_conf_multi HOSTS_OPTIMIZE 0 ACTIVE_SOURCE "" SELECTED_SOURCES "")
+  _opt="$(_num "${1:-0}")"
+  _active="${2:-}"
+  _sel_raw="${3:-}"
+
+  # 当前生效的源：与 selected_sources 的语义保持一致，但不做写回
+  if [ "$_opt" = "1" ]; then
+    _sel_raw="$_sel_raw"
+  else
+    _sel_raw="$_active"
+  fi
+
+  _sel_all=""
+  for _id in $_sel_raw; do
+    source_exists "$_id" || continue
+    case " $_sel_all " in *" $_id "*) continue ;; esac
+    _sel_all="$_sel_all $_id"
+  done
+  _sel_all="$(echo "$_sel_all" | sed 's/^ *//; s/ *$//')"
+
+  _sel_json=""
+  for _id in $_sel_all; do
+    [ -n "$_sel_json" ] && _sel_json="$_sel_json,"
+    _sel_json="$_sel_json\"$(_esc "$_id")\""
+  done
+
+  _items=""
+  for _id in $(source_ids 2>/dev/null); do
+    _name="$(source_name "$_id")"
+    _kind="$(source_kind "$_id")"
+    _urls="$(source_urls "$_id")"
+    _rec="$(_num "$(source_records "$_id")")"
+    _on=0
+    case " $_sel_all " in *" $_id "*) _on=1 ;; esac
+    [ -n "$_items" ] && _items="$_items,"
+    _items="$_items{\"id\":\"$(_esc "$_id")\",\"name\":\"$(_esc "$_name")\",\"kind\":\"$(_esc "$_kind")\",\"records\":$_rec,\"selected\":$_on,\"urls\":\"$(_esc "$_urls")\"}"
+  done
+}
+
+emit_sources_body() {
+  cat <<EOF
+  "optimize": $(_num "$_opt"),
+  "active": "$(_esc "$_active")",
+  "selected": [$_sel_json],
+  "list": [$_items]
+EOF
+}

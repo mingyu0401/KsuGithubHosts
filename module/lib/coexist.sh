@@ -38,14 +38,17 @@ detect_other_hosts_module() {
     [ -e "$_d/disable" ] && continue
     [ -e "$_d/remove" ] && continue
     [ -f "$_d/module.prop" ] || continue
-    if [ -f "$_d/system/etc/hosts" ]; then
-      echo "$_id"
-      return 0
-    fi
-    if find "$_d" -maxdepth 3 -type f \( -iname hosts -o -iname all -o -iname reward \) 2>/dev/null | grep -q .; then
-      echo "$_id"
-      return 0
-    fi
+    # 用纯 shell 通配匹配代替 find：少一个子进程，WebUI 打开时正好跑这条路。
+    # 覆盖对方常见的规则文件名（hosts / all / reward），深度 1~3 层。
+    for _g in "$_d/system/etc/hosts" "$_d/hosts" \
+              "$_d/Host/hosts" "$_d/Host/all" "$_d/Host/reward" \
+              "$_d"/*/hosts "$_d"/*/all "$_d"/*/reward \
+              "$_d"/*/*/hosts "$_d"/*/*/all "$_d"/*/*/reward; do
+      if [ -f "$_g" ]; then
+        echo "$_id"
+        return 0
+      fi
+    done
   done
   return 1
 }
@@ -65,12 +68,12 @@ find_other_source() {
   done
   [ -n "$_cands" ] || return 1
 
-  # 优先选当前正被 bind 的那个
+  # 优先选当前正被 bind 的那个：一次读出所有挂载点再比对，不逐个起 awk
+  _mnts="$(awk '{ print $5 }' /proc/self/mountinfo 2>/dev/null)"
   for _c in $_cands; do
-    if awk -v t="$_c" '$5 == t { found=1 } END { exit(found ? 0 : 1) }' /proc/self/mountinfo 2>/dev/null; then
-      echo "$_c"
-      return 0
-    fi
+    case " $_mnts " in
+      *" $_c "*) echo "$_c"; return 0 ;;
+    esac
   done
 
   # 无挂载信息时，退回第一个规则数足够的候选

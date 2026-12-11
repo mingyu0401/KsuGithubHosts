@@ -47,6 +47,8 @@ do_update() {
 
   _ok=0
   _hit_all=""
+  _local_only=""
+  _min_rec="$(conf_get MIN_ENTRY_COUNT 20)"
   for _id in $_sel; do
     _urls="$(source_urls "$_id")"
     _marker="$(source_marker "$_id")"
@@ -54,7 +56,21 @@ do_update() {
     [ -z "$_marker" ] && _marker="-"
 
     if [ -z "$_urls" ]; then
-      log "[$_id] 注册表里没有 URL，跳过"
+      # 注册表里读不到 URL。内置源必然带 URL，所以这属于异常。
+      # 不能让整次更新因此失败：本地已有数据仍然可以用来重建派生表，
+      # 否则一次取字段失败就等于「更新失败、规则不动」，用户只会看到误导性的报错。
+      _rec="$(source_records "$_id")"
+      _ln="$(source_line "$_id")"
+      log "[$_id] 注册表里没有读到 URL（异常）"
+      log "      诊断：行长度=${#_ln} 字段数=$(source_field_count "$_id") 注册表=$SOURCES_FILE"
+      log "      诊断：原始行 [$_ln]"
+      if [ -f "$_dest" ] && [ "$_rec" -ge "$_min_rec" ] 2>/dev/null; then
+        log "[$_id] 改用本地已有数据继续（$_rec 条）"
+        _ok=1
+        _local_only="$_local_only $_id"
+      else
+        log "[$_id] 本地也没有可用数据，跳过该源"
+      fi
       continue
     fi
 
@@ -70,11 +86,14 @@ do_update() {
   rm -f "$STATE_DIR/.src_hit" 2>/dev/null
 
   if [ "$_ok" != "1" ]; then
-    log "所有选中源均失败，保留本地既有规则"
+    log "所有选中源均不可用（既没有可用 URL，也没有本地数据），保留本地既有规则"
     return 1
   fi
 
-  mark_updated "$(echo "$_hit_all" | sed 's/^ *//; s/ *$//')"
+  _hit_all="$(echo "$_hit_all" | sed 's/^ *//; s/ *$//')"
+  _local_only="$(echo "$_local_only" | sed 's/^ *//; s/ *$//')"
+  [ -n "$_local_only" ] && log "以下源本次沿用本地数据：$_local_only"
+  mark_updated "$_hit_all"
 
   # ---- 重建派生表并生效 ----
   # 域名清单必须与绑定表同源：hosts 指向 127.0.0.1 的域名若没有绑定 IP，
