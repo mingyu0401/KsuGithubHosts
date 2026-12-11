@@ -34,6 +34,7 @@ GH_DIR="$MODDIR"
 CONF_FILE="$GH_DIR/conf/config.prop"
 SOURCES_FILE="$GH_DIR/conf/sources.prop"
 EXTRA_DOMAINS_FILE="$GH_DIR/conf/extra_domains.prop"  # 内置补充域名（源里一般没有）
+FALLBACK_IPS_FILE="$GH_DIR/conf/fallback_ips.prop"    # 同域兜底地址池（主源 IP 被屏蔽时用）
 HOSTS_DIR="$GH_DIR/hosts"
 STATE_DIR="$GH_DIR/state"
 LOG_DIR="$GH_DIR/logs"

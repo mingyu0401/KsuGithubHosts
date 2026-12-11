@@ -202,6 +202,64 @@ build_relay_candidates() {
   return 0
 }
 
+# 默认模式下的「同域兜底地址」。
+#
+# 主源对每个域名只给一个 IP，而这个 IP 一旦被网络屏蔽，整个域名就彻底失联
+# —— 实测 github.com 的 140.82.112.3 与 57.155.223.240 都会间歇性 TCP 超时，
+# 表现就是「刚开机能用、过一会儿又不行」。中继的 dialPinned 本来就支持
+# 同一个域名按顺序试多个地址（每个 5 秒超时），所以这里把「其他内置源」
+# 为同一域名提供的地址按固定顺序附在末尾：
+#   · 不做测速、不做选优，只是主地址连不上时依次试下一个；
+#   · 只给主源已经有的域名补地址，不会凭空引入新域名；
+#   · 关掉 SOURCE_FALLBACK_IPS 就退回纯主源。
+append_fallback_ips() {
+  _af_tgt="$1"
+  [ "$(conf_get SOURCE_FALLBACK_IPS 1)" = "1" ] || return 0
+  [ -f "$_af_tgt" ] || return 0
+
+  _af_active="$(selected_sources 2>/dev/null | tr '\n' ' ')"
+
+  for _af_id in $(source_ids); do
+    case " $_af_active " in
+      *" $_af_id "*) continue ;;
+    esac
+    _af_f="$(source_file "$_af_id")"
+    [ -f "$_af_f" ] || continue
+    grep -vE '^[[:space:]]*(#|$)' "$_af_f" 2>/dev/null |
+      awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+             for (i = 2; i <= NF; i++) if ($i != "") print $i, $1
+           }'
+  done > "$STATE_DIR/.fb_map" 2>/dev/null
+
+  [ -s "$STATE_DIR/.fb_map" ] || { rm -f "$STATE_DIR/.fb_map" 2>/dev/null; return 0; }
+
+  # 人工维护的兜底池（conf/fallback_ips.prop）追加在自动兜底之后。
+  # 网络对 GitHub 边缘的屏蔽是轮换的，光靠「其他内置源」可能全被屏蔽，
+  # 这个池子提供几个实测可用的备用地址。
+  if [ -f "$FALLBACK_IPS_FILE" ]; then
+    awk '
+      !/^[[:space:]]*(#|$)/ {
+        d = $1
+        for (i = 2; i <= NF; i++)
+          if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print d, $i
+      }
+    ' "$FALLBACK_IPS_FILE" >> "$STATE_DIR/.fb_map" 2>/dev/null
+  fi
+
+  awk '
+    NR == FNR { if ($1 !~ /^#/) have[$1] = 1; next }
+    {
+      dom = $1
+      if (!(dom in have)) next
+      key = dom "|" $2
+      if (key in seen) next
+      seen[key] = 1
+      print dom, $2
+    }
+  ' "$_af_tgt" "$STATE_DIR/.fb_map" 2>/dev/null
+  rm -f "$STATE_DIR/.fb_map" 2>/dev/null
+}
+
 # 默认模式：直接把候选表当作严格绑定表用（不测速、不选优）。
 build_relay_pinned_ips() {
   build_relay_candidates || return 1
@@ -214,6 +272,12 @@ build_relay_pinned_ips() {
     echo "# 注意：同一域名的多个 IP 按顺序尝试，不做并发竞速。"
     grep -vE '^[[:space:]]*#' "$RELAY_CANDIDATES" 2>/dev/null
   } > "$_tmp" 2>/dev/null
+
+  # 同域兜底地址：主源的 IP 被网络屏蔽时，按固定顺序继续试其他内置源给
+  # 同一域名提供的地址（不测速、不选优）。
+  append_fallback_ips "$_tmp" > "$_tmp.fb" 2>/dev/null
+  [ -s "$_tmp.fb" ] && cat "$_tmp.fb" >> "$_tmp" 2>/dev/null
+  rm -f "$_tmp.fb" 2>/dev/null
 
   [ -s "$_tmp" ] || { rm -f "$_tmp"; log "严格绑定生成失败：结果为空"; return 1; }
   mv -f "$_tmp" "$RELAY_PINNED_IPS" 2>/dev/null || { cp -f "$_tmp" "$RELAY_PINNED_IPS"; rm -f "$_tmp"; }
@@ -246,16 +310,23 @@ build_relay_vhost() {
     echo "# 格式：本地地址<TAB>域名 [域名...]"
     echo "# 用途：hosts 按此表写地址，中继按此表监听；改动后需重启中继"
     grep -vE '^[[:space:]]*(#|$)' "$RELAY_PINNED_IPS" 2>/dev/null | awk '
+      # 同一域名可能有多行（主源地址 + 兜底地址），先把该域名的完整地址序列
+      # 拼起来，再按「地址序列完全相同」分组 —— 只看第一行会把同域地址拆散。
       {
         d = $1
-        if (d in seen) next
-        seen[d] = 1
-        key = ""
-        for (i = 2; i <= NF; i++) key = key " " $i
-        if (!(key in gid)) { gid[key] = ++n }
-        members[gid[key]] = members[gid[key]] " " d
+        ids = ""
+        for (i = 2; i <= NF; i++) ids = ids " " $i
+        if (d in key) { key[d] = key[d] ids; next }
+        order[++m] = d
+        key[d] = ids
       }
       END {
+        for (j = 1; j <= m; j++) {
+          d = order[j]
+          k = key[d]
+          if (!(k in gid)) { gid[k] = ++n }
+          members[gid[k]] = members[gid[k]] " " d
+        }
         for (i = 1; i <= n; i++) {
           addr = (i <= 120) ? ("127.0.0." i) : "127.0.0.1"
           s = members[i]

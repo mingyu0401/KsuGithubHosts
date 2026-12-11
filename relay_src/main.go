@@ -1092,9 +1092,47 @@ func dialIPs(ctx context.Context, ips []net.IP, port int, allowPrivate bool) (ne
 //
 // 仍然保留拨号超时与 deny 列表：前者防止连不上时无限挂起，
 // 后者是安全网（实测 Fastly 边缘会返回错误页），与是否选优无关。
+// orderPinnedCandidates decides the order to try bound addresses in.
+//
+// 这不是「优选」：不测速、不比较不同源的优劣，只是在同一个域名已经绑定过的
+// 地址之间排个先后。
+//   · 最近确认可用的地址排前面（markGood 缓存 10 分钟）；
+//   · 判定连不上的地址跳过（blacklist 缓存 3 分钟）；
+//   · 全都不可知、或全被拉黑时退回配置顺序 —— 宁可慢，也不能因为黑名单
+//     把整张表判死。
+//
+// 为什么必要：实测一批 GitHub 边缘 IP 会被同时 TCP 屏蔽，而主源的地址往往
+// 排在前面。若每次请求都从第一个地址开始试，每个请求都要白等 5 秒 × 死地址数，
+// 一个页面几十个请求足以把浏览器拖到超时。
+func orderPinnedCandidates(domain string, ips []net.IP) []net.IP {
+	preferred := make([]net.IP, 0, len(ips))
+	rest := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if isKnownGood(domain, ip) {
+			preferred = append(preferred, ip)
+		} else {
+			rest = append(rest, ip)
+		}
+	}
+	if len(preferred) > 0 {
+		return append(preferred, rest...)
+	}
+
+	filtered := make([]net.IP, 0, len(rest))
+	for _, ip := range rest {
+		if !isBlacklisted(domain, ip) {
+			filtered = append(filtered, ip)
+		}
+	}
+	if len(filtered) == 0 {
+		return rest
+	}
+	return filtered
+}
+
 func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, allowPrivate bool, denied *DeniedIPs, domain string) (net.Conn, error) {
 	var lastErr error
-	for _, ip := range ips {
+	for _, ip := range orderPinnedCandidates(domain, ips) {
 		if !validUpstreamIP(ip, allowPrivate) {
 			continue
 		}
@@ -1105,6 +1143,9 @@ func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, all
 		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 		conn, err := dialer.DialContext(ctx, "tcp", address)
 		if err != nil {
+			// 连不上就记 3 分钟，期间不再重复白等 —— 实测一批 GitHub 边缘
+			// 地址会同时被 TCP 屏蔽，每次请求都从头试一遍会把页面拖到超时。
+			blacklist(domain, ip)
 			lastErr = fmt.Errorf("%s: %w", ip, err)
 			continue
 		}
@@ -1112,11 +1153,13 @@ func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, all
 			_ = conn.SetDeadline(time.Now().Add(upstreamFirstByteTimeout))
 			if _, err = conn.Write(initial); err != nil {
 				conn.Close()
+				blacklist(domain, ip)
 				lastErr = fmt.Errorf("%s: %w", ip, err)
 				continue
 			}
 			_ = conn.SetDeadline(time.Time{})
 		}
+		markGood(domain, ip)
 		return conn, nil
 	}
 	if lastErr == nil {
