@@ -18,4 +18,11 @@ fi
 umount_hosts
 stop_relay
 
+# 清理挂载源的运行时目录（位于 /data/adb 之外，不随模块目录一起删除）
+case "$MERGED_DIR" in
+  /data/misc/github_hosts_boost|/data/system/github_hosts_boost|/data/local/tmp/github_hosts_boost)
+    rm -rf "$MERGED_DIR" 2>/dev/null
+    ;;
+esac
+
 log "模块已卸载，hosts 已恢复为系统原始内容"

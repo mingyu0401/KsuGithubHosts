@@ -51,7 +51,38 @@ RELAY_VHOST="$HOSTS_DIR/relay_vhost.txt"        # 回环地址分组（域名 ->
 CUSTOM_HOSTS="$HOSTS_DIR/custom_hosts.txt"      # 用户自定义附加规则
 RELAY_DOMAINS="$HOSTS_DIR/relay_domains.txt"    # 中继模式域名清单
 SYSTEM_BAK="$HOSTS_DIR/system_hosts.bak"        # 系统原始 hosts 备份
-MERGED_HOSTS="$HOSTS_DIR/merged_hosts"          # 实际挂载用的合并文件
+
+# ---- 合并 hosts 的存放位置（必须留在 /data/adb 之外）----
+# KernelSU 的「卸载模块挂载」会在每个应用进程的私有 mount namespace 里
+# 卸掉所有【源路径位于 /data/adb】的挂载，用来向应用隐藏模块文件。
+# 我们的 hosts 正是用 mount --bind 覆盖 /system/etc/hosts，如果源文件在
+# /data/adb 下，就会被一并卸掉：
+#   · root shell / init / netd 里看得到（所以自检、curl 全部正常）
+#   · 普通应用进程里看不到（hosts 退回系统原始的两行 localhost）
+#   · 浏览器于是按 DNS 结果直连，在投毒网络下落到 Fastly 边缘，
+#     报 "Fastly error: unknown domain: github.com"。
+# 实测对照（同一份内容、同一挂载点，只换源路径）：
+#   /data/adb/modules/.../merged_hosts  -> 应用里 hosts 只剩 localhost
+#   /data/adb/ghb_hosts/merged_hosts    -> 同上（整个 /data/adb 都会被剥）
+#   /data/misc/.../merged_hosts         -> 应用里规则完好
+# 因此合并文件必须放在 /data/adb 之外。/data/misc 属设备加密区（DE），
+# post-fs-data 阶段即可读写，且不会被开机清理。
+_pick_merged_dir() {
+  for _d in /data/misc/github_hosts_boost \
+            /data/system/github_hosts_boost \
+            /data/local/tmp/github_hosts_boost; do
+    mkdir -p "$_d" 2>/dev/null || continue
+    if ( : > "$_d/.wtest" ) 2>/dev/null; then
+      rm -f "$_d/.wtest" 2>/dev/null
+      echo "$_d"
+      return 0
+    fi
+  done
+  # 全部失败时退回模块目录（会被 KSU 剥掉，但至少能留下记录）
+  echo "$HOSTS_DIR"
+}
+MERGED_DIR=""  # 由下方初始化
+MERGED_HOSTS=""
 
 STAMP_FILE="$STATE_DIR/last_update"
 SOURCE_FILE="$STATE_DIR/last_source"
@@ -72,6 +103,16 @@ RELAY_SIG="$STATE_DIR/relay.sig"
 SYS_HOSTS="/system/etc/hosts"
 
 mkdir -p "$HOSTS_DIR" "$STATE_DIR" "$LOG_DIR" 2>/dev/null
+
+# 合并文件实际存放位置（详见上方说明：必须在 /data/adb 之外）
+MERGED_DIR="$(_pick_merged_dir)"
+MERGED_HOSTS="$MERGED_DIR/merged_hosts"
+mkdir -p "$MERGED_DIR" 2>/dev/null
+# 迁移：旧版本把合并文件放在模块目录，内容先搬过去，
+# 免得换路径后第一次启动出现「挂载点还在、源文件却是空的」。
+if [ "$MERGED_DIR" != "$HOSTS_DIR" ] && [ ! -s "$MERGED_HOSTS" ] && [ -s "$HOSTS_DIR/merged_hosts" ]; then
+  cp -f "$HOSTS_DIR/merged_hosts" "$MERGED_HOSTS" 2>/dev/null
+fi
 
 # 中继管理函数（依赖上面的 conf_get / log / BB / CURL_BIN）
 . "$GH_DIR/lib/relay.sh" 2>/dev/null
