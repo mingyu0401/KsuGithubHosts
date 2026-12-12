@@ -190,6 +190,17 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
 }
 .form input::placeholder { color: var(--text-3); }
 .form .btn { flex: none; min-width: 0; }
+
+/* 健康面板：域名绑定表 */
+.bind { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 12.5px; }
+.bind + .bind { border-top: 1px solid var(--border); }
+.bind .st { flex: none; width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; font-weight: 500; }
+.bind.ok .st { background: var(--ok-bg); color: var(--ok); }
+.bind.err .st { background: var(--err-bg); color: var(--err); }
+.bind.na .st { background: var(--surface-2); color: var(--text-3); }
+.bind .dm { flex: 1 1 45%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.bind .ipa { flex: 1 1 40%; min-width: 0; text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bind .ms { flex: none; width: 52px; text-align: right; color: var(--text-3); font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -203,6 +214,7 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
 
 <div class="tabs">
   <button class="tab on" data-p="status">状态</button>
+  <button class="tab" data-p="health">健康面板</button>
   <button class="tab" data-p="access">访问日志</button>
   <button class="tab" data-p="module">模块日志</button>
 </div>
@@ -223,11 +235,6 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
       <span class="k">文件大小</span><span class="v" id="e-bytes">—</span>
       <span class="k">挂载来源</span><span class="v mono dim" id="m-src">—</span>
     </div>
-  </div>
-
-  <div class="card">
-    <div class="card-h"><span>健康检查</span></div>
-    <div class="checks" id="checks"></div>
   </div>
 
   <div class="card" id="co-card" style="display:none">
@@ -316,6 +323,59 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
       <button class="btn" id="btn-remount">重新挂载</button>
     </div>
     <div class="note" id="act-note"></div>
+  </div>
+
+</div>
+
+<!-- ============ 健康面板 ============ -->
+<div class="panel" id="p-health">
+
+  <div class="toolbar" style="margin-bottom:8px">
+    <span class="note" style="margin:0" id="hp-summary">—</span>
+    <label><input type="checkbox" id="hp-auto" checked> 每 3 秒自动刷新</label>
+  </div>
+
+  <div class="card">
+    <div class="card-h"><span>健康检查</span></div>
+    <div class="checks" id="checks"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-h">
+      <span>域名绑定与连通</span>
+      <span class="badge info" id="hp-badge"><span class="dot"></span><span id="hp-text">—</span></span>
+    </div>
+    <div class="note" id="hp-probe-note" style="margin-top:0;margin-bottom:8px"></div>
+    <div class="actions" style="margin-bottom:10px">
+      <button class="btn" id="btn-probe">立即探测</button>
+    </div>
+    <div id="hp-rows"><div class="empty">加载中…</div></div>
+    <div class="note">连通 = 从本机直连绑定 IP 做完整 HTTPS 握手（与优选引擎同一判据），不经过中继，约 1~2 分钟跑完一轮。IP 列含行内兜底地址，仅首个为当前生效地址。</div>
+  </div>
+
+  <div class="card">
+    <div class="card-h">
+      <span>中继监听</span>
+      <span class="badge info" id="hl-badge"><span class="dot"></span><span id="hl-text">—</span></span>
+    </div>
+    <div class="rows">
+      <span class="k">进程</span><span class="v mono" id="hl-pid">—</span>
+      <span class="k">心跳</span><span class="v" id="hl-hb">—</span>
+      <span class="k">绑定表</span><span class="v" id="hl-mode">—</span>
+    </div>
+    <div class="note" id="hl-listen" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-h">
+      <span>挂载链路</span>
+      <span class="badge info" id="hm-badge"><span class="dot"></span><span id="hm-text">—</span></span>
+    </div>
+    <div class="rows">
+      <span class="k">挂载来源</span><span class="v mono dim" id="hm-src">—</span>
+      <span class="k">合并文件</span><span class="v mono dim" id="hm-merged">—</span>
+    </div>
+    <div class="note" id="hm-note" style="margin-top:8px"></div>
   </div>
 
 </div>
@@ -638,6 +698,184 @@ function renderStatus(d) {
   setText("u-src", u.source || "—");
 }
 
+/* ---------- 健康面板 ---------- */
+/* 数据来自 health.sh（status + health）。连通探测是几十个 curl 的重活，
+   设备侧由 lib/health_probe.sh 后台跑约 1~2 分钟，轮询只读它的缓存；
+   缓存缺失或超过 5 分钟时自动拉起一轮。3 秒轮询只在本页打开时进行。 */
+let hpTimer = null;
+let lastHealth = null;
+let hpLastTrigger = 0;
+
+/* /proc/net/tcp 的 local address 是小端十六进制：0100007F = 127.0.0.1 */
+function hexToIp(h) {
+  if (!/^[0-9A-Fa-f]{8}$/.test(h)) return h;
+  const b = [];
+  for (let i = 3; i >= 0; i--) b.push(parseInt(h.substr(i * 2, 2), 16));
+  return b.join(".");
+}
+
+function startHealthPoll() {
+  if (hpTimer) return;
+  hpTimer = setInterval(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    loadHealth();
+  }, 3000);
+}
+function stopHealthPoll() {
+  if (hpTimer) { clearInterval(hpTimer); hpTimer = null; }
+}
+
+async function loadHealth() {
+  const sum = $("hp-summary");
+  try {
+    const r = await sh(WEB + "/health.sh");
+    const txt = (r.stdout || "").trim();
+    if (r.errno !== 0 && !txt) {
+      throw new Error((r.stderr || "").trim() || "采集失败 (errno " + r.errno + ")");
+    }
+    const data = JSON.parse(txt.slice(txt.indexOf("{")));
+    if (data.status) { lastStatus = data.status; renderStatus(data.status); }
+    if (data.health) { lastHealth = data.health; renderHealth(data.health); }
+    if (sum) sum.textContent = "";
+  } catch (e) {
+    if (sum) sum.textContent = "健康数据刷新失败：" + String(e.message || e);
+  }
+}
+
+async function triggerProbe(manual) {
+  const note = $("hp-probe-note");
+  try {
+    const r = await sh(WEB + "/probe.sh");
+    const out = (r.stdout || "").trim();
+    if (manual && note) note.textContent = out || "探测进行中…";
+  } catch (e) {
+    if (manual && note) note.textContent = "触发失败：" + String(e.message || e);
+  }
+  /* 拉起后稍等片刻再拉一次状态，让「探测中」标记尽快出现 */
+  setTimeout(() => {
+    if (document.hidden || !$("p-health").classList.contains("on")) return;
+    loadHealth();
+  }, 1500);
+}
+
+function renderHealth(h) {
+  const p = h.probe || {};
+  const rows = h.rows || [];
+
+  /* ---- 摘要徽章与探测状态 ---- */
+  const running = p.running === 1;
+  const total = Number(p.total || 0), ok = Number(p.ok || 0);
+  const stale = (Number(p.age) < 0 || Number(p.age) > 300) && !running;
+  const hasData = total > 0;
+
+  if (running) setBadge("hp-badge", "hp-text", "info", "探测中…");
+  else if (hasData) {
+    const bad = total - ok;
+    setBadge("hp-badge", "hp-text", bad === 0 ? "ok" : (ok === 0 ? "err" : "warn"),
+      ok + " / " + total + " 通");
+  } else setBadge("hp-badge", "hp-text", "info", "未探测");
+
+  const note = $("hp-probe-note");
+  if (note) {
+    let t;
+    if (running) t = "连通探测进行中，约 1~2 分钟出全量结果…";
+    else if (!hasData) t = "还没有探测数据，正在自动开始第一轮…";
+    else if (stale) t = "上次探测 " + (p.ts || "") + "，数据已超过 5 分钟，正在自动重新探测…";
+    else t = "上次探测 " + (p.ts || "") + "（" + p.age + " 秒前）";
+    note.textContent = t;
+    note.classList.toggle("warn", stale);
+  }
+
+  /* 缓存缺失/过期且没有探测在跑时自动拉起（5 分钟内最多自动触发一次） */
+  if ((Number(p.age) < 0 || Number(p.age) > 300) && !running &&
+      Date.now() - hpLastTrigger > 320000) {
+    hpLastTrigger = Date.now();
+    triggerProbe(false);
+  }
+
+  const btn = $("btn-probe");
+  if (btn) btn.disabled = running;
+
+  /* ---- 域名绑定与连通 ---- */
+  const box = $("hp-rows");
+  if (box) {
+    if (!rows.length) {
+      box.innerHTML = '<div class="empty">绑定表为空，先执行一次「立即更新」</div>';
+    } else {
+      box.innerHTML = rows.map(r => {
+        let cls, ic, ms;
+        if (Number(r.pb) === 0) { cls = "na"; ic = "·"; ms = "未测"; }
+        else if (Number(r.st) === 1) { cls = "ok"; ic = "✓"; ms = r.ms + " ms"; }
+        else { cls = "err"; ic = "×"; ms = "超时"; }
+        const ips = String(r.ip || "").split(",");
+        const ipShow = ips[0] + (ips.length > 1 ? " +" + (ips.length - 1) : "");
+        return '<div class="bind ' + cls + '" title="' +
+          escapeHtml(r.d + " → " + r.ip + (r.vh ? "（本地 " + r.vh + "）" : "")) + '">' +
+          '<span class="st">' + ic + '</span>' +
+          '<span class="dm">' + escapeHtml(r.d) + '</span>' +
+          '<span class="ipa">' + escapeHtml(ipShow) + '</span>' +
+          '<span class="ms">' + ms + '</span></div>';
+      }).join("");
+    }
+  }
+
+  /* ---- 中继监听 ---- */
+  const listens = (h.relayListen || []).map(hexToIp);
+  const want = Number(h.vhostWant || 0);
+  const miss = Number(h.listenMiss || 0);
+  const rly = lastStatus ? lastStatus.relay : null;
+  const hb = h.heartbeat === 1;
+  const rlRunning = !!(rly && rly.state === "running");
+
+  if (rlRunning && hb && miss === 0 && Number(rly.listening) > 0) {
+    setBadge("hl-badge", "hl-text", "ok", "正常");
+  } else if (rlRunning) {
+    setBadge("hl-badge", "hl-text", "warn", "异常");
+  } else {
+    setBadge("hl-badge", "hl-text", "err", "未运行");
+  }
+  setText("hl-pid", rly && rly.pid ? "PID " + rly.pid : "—");
+  setText("hl-hb", hb ? "正常（15 秒一跳）" : (rlRunning ? "已停止（进程假活）" : "—"));
+  const live = (rly && rly.liveMode) || "none";
+  setText("hl-mode",
+    live === "pinned" ? "已加载当前绑定表" :
+    live === "stale" ? "指向过期绑定表" :
+    live === "unbound" ? "未带绑定表" : "—");
+
+  const hlNote = $("hl-listen");
+  if (hlNote) {
+    if (!rlRunning) {
+      hlNote.textContent = "中继未运行，hosts 指向的回环地址无人转发，GitHub 将不可达。";
+    } else {
+      let t = "已监听 " + listens.length + " 个回环地址 :443";
+      if (want > 0) t += "（分组要求 " + want + " 个" + (miss > 0 ? "，缺 " + miss + " 个" : "") + "）";
+      if (listens.length) {
+        t += "：" + listens.slice(0, 10).join("、") + (listens.length > 10 ? " 等" : "");
+      }
+      hlNote.textContent = t;
+    }
+  }
+
+  /* ---- 挂载链路 ---- */
+  const mg = h.mount || {};
+  const ourOk = mg.our === 1 && mg.mounted === 1 && mg.foreign === 0 && mg.nul === 0;
+  if (ourOk) setBadge("hm-badge", "hm-text", "ok", "链路正常");
+  else if (mg.mounted === 1 && mg.nul === 0) setBadge("hm-badge", "hm-text", "warn", "需注意");
+  else setBadge("hm-badge", "hm-text", "err", "异常");
+
+  setText("hm-src", mg.src || "（系统原始）");
+  setText("hm-merged", mg.merged || "—");
+  const hmNote = $("hm-note");
+  if (hmNote) {
+    hmNote.textContent =
+      (mg.our === 1 ? "✓ 本模块挂载生效" : "✗ 不是本模块挂载") +
+      " · " + (mg.mounted === 1 ? "✓ 挂载存在" : "✗ 挂载不存在") +
+      " · " + (mg.foreign === 0 ? "✓ 无外来 bind" : "✗ merged_hosts 被外来 bind 覆盖") +
+      " · " + (mg.nul === 0 ? "✓ 内容完整" : "✗ 含 NUL 损坏");
+    hmNote.classList.toggle("warn", !ourOk);
+  }
+}
+
 /* ---------- 源列表 ---------- */
 
 // 单引号包裹，交给 sh 执行。配合输入校验（拒绝 ' " ` $ |）使用。
@@ -883,6 +1121,9 @@ document.querySelectorAll(".tab").forEach(t => {
     $("p-" + t.dataset.p).classList.add("on");
     if (t.dataset.p === "access") loadAccess();
     if (t.dataset.p === "module") loadModule();
+    /* 健康面板：进入时立即刷一次并启动 3 秒轮询，离开即停 */
+    if (t.dataset.p === "health") { loadHealth(); startHealthPoll(); }
+    else stopHealthPoll();
   });
 });
 
@@ -898,6 +1139,7 @@ $("m-which").addEventListener("change", loadModule);
 $("m-tail").addEventListener("change", loadModule);
 $("sw-opt").addEventListener("change", e => toggleOptimize(e.target.checked));
 $("btn-add").addEventListener("click", addSource);
+$("btn-probe").addEventListener("click", () => triggerProbe(true));
 $("add-url").addEventListener("keydown", e => { if (e.key === "Enter") addSource(); });
 
 loadSnapshot();

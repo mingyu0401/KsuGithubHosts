@@ -416,3 +416,142 @@ emit_sources_body() {
   "list": [$_items]
 EOF
 }
+
+# ============================================================
+#  健康面板采集（3 秒轮询，必须全走只读 + 内建命令）
+#  内容：域名 -> 绑定 IP / 回环分组 / 连通探测缓存；中继监听地址明细；
+#        挂载链路（merged_hosts、外来 bind、SELinux、心跳）。
+#  连通探测是重活（几十个 curl），不在轮询里跑 —— 这里只读
+#  state/health_probe.txt 缓存；缓存过期由前端触发 webroot/probe.sh。
+# ============================================================
+collect_health() {
+  # ---- 各域名绑定与分组：一次 awk 同时吃两张表 ----
+  # 绑定表：域名 -> 上游 IP（行首为主地址，行内其余是兜底地址）
+  # 分组表：域名 -> 127.0.0.x（它决定 hosts 写哪个回环地址）
+  # 探测缓存：域名 -> 状态/耗时（可能缺，缓存还没生成时按「未测」处理）
+  _h_bindings=""
+  [ -f "$RELAY_PINNED_IPS" ] && _h_bindings="$RELAY_PINNED_IPS"
+  _h_vhost=""
+  [ -f "$RELAY_VHOST" ] && _h_vhost="$RELAY_VHOST"
+  _h_probe=""
+  [ -f "$HEALTH_PROBE" ] && _h_probe="$HEALTH_PROBE"
+
+  if [ -n "$_h_bindings" ] && [ -s "$_h_bindings" ]; then
+    _h_rows=$(awk -v P="$_h_bindings" -v V="$_h_vhost" -v PBE="$_h_probe" '
+      FILENAME == P && /^[[:space:]]*(#|$)/ { next }
+      FILENAME == P && NF >= 2 && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+        ips = $2
+        for (i = 3; i <= NF; i++) ips = ips "," $i
+        bind[$1] = ips
+        order[++m] = $1
+        next
+      }
+      FILENAME == V && /^[[:space:]]*(#|$)/ { next }
+      FILENAME == V {
+        for (i = 2; i <= NF; i++) vh[$i] = $1
+        next
+      }
+      FILENAME == PBE && /^[[:space:]]*(ts|total|ok)=/ { next }
+      FILENAME == PBE && split($0, a, "|") >= 3 { probed[a[1]] = 1; pr[a[1]] = a[3]; pms[a[1]] = a[4] }
+      END {
+        for (j = 1; j <= m; j++) {
+          d = order[j]
+          gsub(/["\\]/, "", d)
+          printf "%s|%s|%s|%d|%d|%d\n", d, bind[d], vh[d], probed[d] + 0, pr[d] + 0, pms[d] + 0
+        }
+      }
+    ' "$_h_bindings" $_h_vhost $_h_probe 2>/dev/null)
+  fi
+
+  # 探测缓存头部（时间 / 总数 / 成功数）。等号分隔，read 拆键值。
+  _h_ts=""; _h_total=""; _h_ok=""
+  if [ -f "$HEALTH_PROBE" ]; then
+    while IFS='=' read -r _hk _hv; do
+      case "$_hk" in
+        ts)    _h_ts="$_hv" ;;
+        total) _h_total="$_hv" ;;
+        ok)    _h_ok="$_hv"; break ;;
+      esac
+    done < "$HEALTH_PROBE"
+  fi
+
+  # 探测是否在跑 / 缓存年龄（秒）。老于 300 秒视为过期，前端会重新触发。
+  _h_probe_running=0
+  if [ -f "$HEALTH_PROBE_STATE" ]; then
+    _h_ppid=""
+    { read -r _h_ppid < "$HEALTH_PROBE_STATE"; } 2>/dev/null
+    case "$_h_ppid" in
+      ''|*[!0-9]*) : ;;
+      *) [ -d "/proc/$_h_ppid" ] && _h_probe_running=1 ;;
+    esac
+  fi
+  _h_age=-1
+  if [ -f "$HEALTH_PROBE" ]; then
+    _h_mt="$(stat -c '%Y' "$HEALTH_PROBE" 2>/dev/null | tr -d ' ')"
+    _h_now="$(date +%s 2>/dev/null | tr -d ' ')"
+    case "$_h_mt" in ''|*[!0-9]*) : ;;
+      *) case "$_h_now" in ''|*[!0-9]*) : ;;
+           *) _h_age=$((_h_now - _h_mt)) ;;
+         esac ;;
+    esac
+    case "$_h_age" in ''|*[!0-9]*) _h_age=-1 ;; esac
+  fi
+
+  # ---- 中继监听地址明细：一次 awk 取全部 LISTEN 项 ----
+  _h_listens="$(relay_listen_addrs 443 2>/dev/null | sort | tr '\n' ' ')"
+  _h_vhost_want="$(relay_vhost_addrs 2>/dev/null | sort | tr '\n' ' ')"
+  # 期望但未监听的地址数（十六进制比较，逻辑同 relay_vhost_missing）
+  _h_miss=0
+  for _h_a in $(relay_vhost_addrs 2>/dev/null | awk -F. '{ printf "%02X%02X%02X%02X\n", $4, $3, $2, $1 }' 2>/dev/null); do
+    case " $_h_listens " in
+      *" ${_h_a} "*) : ;;
+      *) _h_miss=$((_h_miss + 1)) ;;
+    esac
+  done
+
+  # ---- 中继心跳 ----
+  _h_hb=0
+  if relay_heartbeat_fresh 45 2>/dev/null; then _h_hb=1; fi
+
+  # ---- 挂载链路 ----
+  _h_sys="$(detect_sys_hosts 2>/dev/null)"
+  _h_mount_src="$(hosts_mount_source 2>/dev/null)"
+  _h_our=0
+  is_our_mount "$_h_sys" 2>/dev/null && _h_our=1
+  _h_mounted=0
+  is_hosts_mounted "$_h_sys" 2>/dev/null && _h_mounted=1
+  _h_foreign=0
+  awk -v t2="$MERGED_HOSTS" '$5 == t2 { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null && _h_foreign=1
+  _h_nul=0
+  has_nul_bytes "$MERGED_HOSTS" 2>/dev/null && _h_nul=1
+}
+
+emit_health_body() {
+  printf '    "probe": {"ts": "%s", "total": %s, "ok": %s, "age": %s, "running": %s},\n' \
+    "$(_esc "$_h_ts")" "$(_num "$_h_total")" "$(_num "$_h_ok")" \
+    "$(_nums "$_h_age")" "$(_num "$_h_probe_running")"
+  printf '    "relayListen": ['
+  _h_first=1
+  for _h_a in $_h_listens; do
+    [ "$_h_first" = "1" ] || printf ', '
+    printf '"%s"' "$_h_a"
+    _h_first=0
+  done
+  printf '],\n'
+  printf '    "vhostWant": %d, "listenMiss": %d, "heartbeat": %d,\n' \
+    "$(_num "$(printf '%s' "$_h_vhost_want" | wc -w | tr -d ' ')")" \
+    "$(_num "$_h_miss")" "$(_num "$_h_hb")"
+  printf '    "mount": {"our": %d, "mounted": %d, "foreign": %d, "nul": %d, "src": "%s", "merged": "%s"},\n' \
+    "$(_num "$_h_our")" "$(_num "$_h_mounted")" "$(_num "$_h_foreign")" \
+    "$(_num "$_h_nul")" "$(_esc "$_h_mount_src")" "$(_esc "$MERGED_HOSTS")"
+  printf '    "rows": ['
+  printf '%s\n' "$_h_rows" | awk -F'|' '
+    $1 == "" { next }
+    {
+      gsub(/["\\]/, "", $1); gsub(/["\\]/, "", $2); gsub(/["\\]/, "", $3)
+      if (NR > 1) printf ","
+      printf "{\"d\":\"%s\",\"ip\":\"%s\",\"vh\":\"%s\",\"pb\":%d,\"st\":%d,\"ms\":%d}", $1, $2, $3, $4, $5, $6
+    }
+  ' 2>/dev/null
+  printf ']\n'
+}

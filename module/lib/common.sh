@@ -101,6 +101,11 @@ JOB_REQ="$STATE_DIR/job.req"       # 任务运行期间又有新变更时登记�
 # 中继启动时各输入文件的「指纹」（mtime:size）。中继不热加载绑定表/分组表，
 # 文件变了就必须重启，否则 hosts 指向新地址、中继却还在用旧绑定。
 RELAY_SIG="$STATE_DIR/relay.sig"
+# 连通探测缓存（lib/health_probe.sh 后台写入，webroot/health.sh 读取）。
+# 全量探测是几十个 curl 的重活，不能进 3 秒轮询；轮询只读这份缓存，
+# 缓存过期时由前端经 webroot/probe.sh 再触发一轮。
+HEALTH_PROBE="$STATE_DIR/health_probe.txt"
+HEALTH_PROBE_STATE="$STATE_DIR/health_probe.state"  # 探测单实例标记（内容为 PID）
 
 SYS_HOSTS="/system/etc/hosts"
 
