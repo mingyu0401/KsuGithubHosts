@@ -107,8 +107,7 @@ if [ "$(conf_get MOUNT_ENABLE 1)" = "1" ]; then
 fi
 
 # ---- 启动守护进程 ----
-if command -v setsid >/dev/null 2>&1; then
-  setsid nohup sh "$MODDIR/lib/daemon.sh" >/dev/null 2>&1 < /dev/null &
-else
-  nohup sh "$MODDIR/lib/daemon.sh" >/dev/null 2>&1 &
-fi
+# 走 ensure_daemon 而不是直接拉进程：它会校验「已在跑的那个是不是当前
+# 代码版本」，旧版本就杀掉重起。否则模块热更新后旧实例会一直活着，
+# 仍按旧的 MERGED_HOSTS 路径去挂载，与新版互抢（实测四个实例互相打架）。
+ensure_daemon >/dev/null 2>&1 || log "警告：守护进程启动失败"

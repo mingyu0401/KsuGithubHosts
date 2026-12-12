@@ -266,9 +266,10 @@ build_merged_overlay() {
     return 1
   fi
 
-  # 原地写入，保持 inode 不变（已有 bind 挂载才不会失效）
+  # 原地写入，保持 inode 不变（已有 bind 挂载才不会失效）。
+  # write_inplace 不先截断，避免读写方撞见「hosts 变空」的窗口。
   if [ -f "$_out" ]; then
-    cat "$_tmp" > "$_out" 2>/dev/null || { rm -f "$_tmp"; log "叠加失败：原地写入失败"; return 1; }
+    write_inplace "$_tmp" "$_out" || { rm -f "$_tmp"; log "叠加失败：原地写入失败"; return 1; }
     rm -f "$_tmp" 2>/dev/null
   else
     mv -f "$_tmp" "$_out" 2>/dev/null || { cp -f "$_tmp" "$_out"; rm -f "$_tmp"; }

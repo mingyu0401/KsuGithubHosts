@@ -12,18 +12,74 @@ done
 [ -z "$MODDIR" ] && MODDIR="${0%/*}/.."
 . "$MODDIR/lib/common.sh"
 
-# ---- 防重复启动 ----
-if [ -f "$PID_FILE" ]; then
-  _old="$(cat "$PID_FILE" 2>/dev/null)"
-  if [ -n "$_old" ] && [ -d "/proc/$_old" ]; then
-    echo "守护进程已在运行 (PID $_old)"
-    exit 0
+# ---- 单实例：锁目录 + 代码指纹 ----
+# 只有持锁者才是权威实例。启动者按顺序决策：
+#   · 锁不存在        → 抢锁，成为权威实例，并杀掉其它所有实例（新实例总是赢）
+#   · 锁主人是自己    → exec 重启，直接接管
+#   · 主人活着且同版本 → 真·重复启动，退出
+#   · 主人活着但旧代码 → 它在跑旧逻辑（旧 MERGED_HOSTS 会顶掉新路径的挂载），杀掉后重抢
+#   · 主人已死        → 清残锁后重抢
+_build="$(daemon_build_id)"
+_ok=0
+_wait=0
+while [ "$_ok" = "0" ]; do
+  if mkdir "$DAEMON_LOCK" 2>/dev/null; then
+    echo "$$" > "$DAEMON_LOCK/pid" 2>/dev/null
+    _ok=1
+    break
   fi
-fi
+  _owner="$(cat "$DAEMON_LOCK/pid" 2>/dev/null)"
+  if [ "$_owner" = "$$" ]; then
+    _ok=1
+    break
+  fi
+  _alive=0
+  if [ -n "$_owner" ] && [ -d "/proc/$_owner" ]; then
+    _ocmd="$( ( tr '\0' ' ' < "/proc/$_owner/cmdline" ) 2>/dev/null )"
+    case "$_ocmd" in
+      *"lib/daemon.sh"*) _alive=1 ;;
+    esac
+  fi
+  if [ "$_alive" = "1" ]; then
+    _ob="$(cat "$DAEMON_BUILD_FILE" 2>/dev/null)"
+    if [ "$_ob" = "$_build" ]; then
+      echo "守护进程已在运行 (PID $_owner)"
+      exit 0
+    fi
+    log "守护进程 $_owner 仍在运行旧代码，接管"
+  fi
+  # 陈旧锁，或主人是旧代码实例：清锁重抢（旧实例随后由 prune_daemons 处理）
+  rm -rf "$DAEMON_LOCK" 2>/dev/null
+  _wait=$((_wait + 1))
+  [ "$_wait" -gt 25 ] && break
+  sleep 0.2
+done
+[ "$_ok" = "1" ] || { echo "无法获取守护进程锁，退出"; exit 1; }
+
+# 收敛为单实例：多进程会各自按自己的 MERGED_HOSTS 判「挂载不是我挂的」，
+# 你卸我挂、我卸你挂，挂载源在 /data/adb 与 /data/misc 之间来回跳，
+# 跳回 /data/adb 时应用进程就读不到 hosts 了。
+prune_daemons "$$"
+
 echo "$$" > "$PID_FILE" 2>/dev/null
+printf '%s\n' "$_build" > "$DAEMON_BUILD_FILE" 2>/dev/null
+chown 0:0 "$DAEMON_BUILD_FILE" 2>/dev/null
+chmod 0644 "$DAEMON_BUILD_FILE" 2>/dev/null
+
+# 退出清理：释放锁、删掉属于自己的 pid 文件。
+# 注意 TERM/INT/HUP 必须【清理后真的退出】—— 只写清理不留 exit 的话，
+# 收到 TERM 后进程会继续跑主循环，kill 方等不到退出就只能 -9，
+# 而这正是「旧实例杀不掉、与新实例互抢挂载」的起点。
+_cleanup() {
+  rm -rf "$DAEMON_LOCK" 2>/dev/null
+  [ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ] && rm -f "$PID_FILE" 2>/dev/null
+  return 0
+}
+trap '_cleanup' EXIT
+trap '_cleanup; exit 0' INT TERM HUP
 
 log_rotate
-log "守护进程启动 (PID $$)"
+log "守护进程启动 (PID $$，代码指纹 $(echo "$_build" | cut -c1-8))"
 
 # ---- 启动时补更新 ----
 _hours="$(conf_get UPDATE_INTERVAL_HOURS 2)"
@@ -59,6 +115,16 @@ fi
 # 「Fastly error: unknown domain: github.com」。
 # 原来最长要等 5 分钟才自愈，现在最长 20 秒。
 while true; do
+  # ---- 代码指纹自检 ----
+  # 模块被重新安装/更新后，磁盘上的 lib/*.sh 变了，但内存里跑的还是旧逻辑。
+  # 旧逻辑最典型的错是仍把 hosts 从 /data/adb 挂出去 —— 而 KernelSU 会把该
+  # 路径的挂载从应用进程里剥掉，浏览器随即回落到投毒 DNS。
+  # 这里用 exec 原地重启（PID 不变，锁还握在自己手里，不会被当成重复启动）。
+  if [ "$(daemon_build_id)" != "$_build" ]; then
+    log "检测到模块代码已更新，重启守护进程以载入新逻辑"
+    exec sh "$MODDIR/lib/daemon.sh"
+  fi
+
   _interval="$(conf_get DAEMON_INTERVAL 300)"
   [ -z "$_interval" ] && _interval=300
   case "$_interval" in ''|*[!0-9]*) _interval=300 ;; esac
@@ -190,7 +256,19 @@ while true; do
   # 中继比挂载更致命：中继没跑时 hosts 指向的回环地址无人转发，
   # 所有 GitHub 域名一起挂掉。所以先查中继。
   _tick=0
+  _build_tick=0
   while [ "$_tick" -lt "$_interval" ]; do
+    # 代码指纹抽查：慢轮默认 5 分钟一次，太久；这里每 5 个快检（约 100 秒）
+    # 比对一次，模块热更新后能较快换上新逻辑。
+    _build_tick=$((_build_tick + 1))
+    if [ "$_build_tick" -ge 5 ]; then
+      _build_tick=0
+      if [ "$(daemon_build_id)" != "$_build" ]; then
+        log "检测到模块代码已更新（快检），重启守护进程"
+        exec sh "$MODDIR/lib/daemon.sh"
+      fi
+    fi
+
     if [ "$(conf_get RELAY_ENABLE 1)" = "1" ]; then
       if ! relay_alive; then
         log "快检：中继未运行，立即重启"
@@ -209,7 +287,7 @@ while true; do
     if [ "$(conf_get MOUNT_ENABLE 1)" = "1" ]; then
       _qt="$(detect_sys_hosts)"
       if ! is_our_mount "$_qt"; then
-        log "快检：$_qt 已不是本模块挂载，立即恢复"
+        log "快检：$_qt 已不是本模块挂载（当前源：$(hosts_mount_source)），立即恢复"
         clear_foreign_bind_on_merged "$MERGED_HOSTS" >/dev/null 2>&1
         mount_hosts >/dev/null 2>&1
       fi

@@ -12,6 +12,10 @@ MODDIR="${0%/*}"
 
 chmod 0755 "$MODDIR/bin/access_relay" 2>/dev/null
 
+# 旧代码守护进程必须先清掉：它内存里还是旧的 MERGED_HOSTS 路径，
+# 下面刚挂好的东西会在 20 秒内被它改回 /data/adb（应用读不到）。
+prune_stale_daemons
+
 echo "=== GitHub Hosts 加速：免重启应用 ==="
 
 # ---- 中继必须先启动 ----
@@ -73,4 +77,18 @@ if mount_hosts force; then
 else
   echo "[失败] 挂载失败，详见 $LOG_FILE"
   exit 1
+fi
+
+echo ""
+echo "[守护] 校验守护进程 ..."
+if ensure_daemon; then
+  echo "      运行中（PID $(cat "$PID_FILE" 2>/dev/null)，代码指纹 $(daemon_build_id | cut -c1-8)）"
+  _src="$(hosts_mount_source)"
+  case "$_src" in
+    */$MODID/*|*/github_hosts_boost/*) echo "      挂载源：$_src" ;;
+    "") echo "      挂载源：（未读到，可能未挂载）" ;;
+    *)  echo "      [警告] 挂载源不在本模块目录下：$_src" ;;
+  esac
+else
+  echo "      [警告] 守护进程未能启动，自动更新与挂载自愈将不可用"
 fi

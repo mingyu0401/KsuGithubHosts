@@ -87,6 +87,8 @@ MERGED_HOSTS=""
 STAMP_FILE="$STATE_DIR/last_update"
 SOURCE_FILE="$STATE_DIR/last_source"
 PID_FILE="$STATE_DIR/daemon.pid"
+DAEMON_LOCK="$STATE_DIR/.daemon.lock"
+DAEMON_BUILD_FILE="$STATE_DIR/daemon.build"
 LOG_FILE="$LOG_DIR/update.log"
 OPTIMIZE_STAMP="$STATE_DIR/last_optimize"
 OPTIMIZE_RESULT="$STATE_DIR/optimize_result"
@@ -251,6 +253,163 @@ queue_apply_bg() {
 # 换源/重建一次会反复问「当前选中哪些源」，每次都 grep 配置 + 逐个校验 ID
 # 要十几个进程，缓存后只剩第一次的开销。
 SEL_GEN=0
+
+# ---- 守护进程单实例管理 ----
+# 背景（实测事故）：模块被重装或被手动执行多次后，state 目录被重建、
+# pid 文件随之丢失，旧的守护进程却不会自己退出。多个 daemon.sh 同时在跑
+# 时各自的 MERGED_HOSTS 可能还停在旧路径（/data/adb/...），于是每 20 秒
+# 快检里「这不是本模块的挂载」对彼此都成立 —— 你卸我挂、我卸你挂，
+# 挂载源在两个路径之间来回跳；跳回 /data/adb 时应用进程读不到 hosts
+# （KernelSU 会剥掉该路径的挂载），GitHub 立即回落投毒 DNS。
+# 同时四次并发重写 1.7 万行 hosts，读方还会撞上「文件刚被截断为空」的窗口。
+# 所以：必须保证「同一时刻只有一个守护进程，且它跑的是磁盘上的当前代码」。
+
+# 代码指纹：lib/*.sh 全部内容 + 版本号。用来识别「内存里跑的是旧代码」。
+daemon_build_id() {
+  _db_out=""
+  if command -v md5sum >/dev/null 2>&1; then
+    _db_out="$(cat "$GH_DIR"/lib/*.sh "$GH_DIR/module.prop" 2>/dev/null | md5sum 2>/dev/null | cut -d' ' -f1)"
+  fi
+  if [ -z "$_db_out" ]; then
+    # 没有 md5sum 时退回 cksum（不同长度也算变化）
+    _db_out="$(cat "$GH_DIR"/lib/*.sh "$GH_DIR/module.prop" 2>/dev/null | cksum 2>/dev/null | tr -d ' ')"
+  fi
+  echo "$_db_out"
+}
+
+# 列出本模块所有 daemon.sh 实例的 pid（可排除指定 pid，通常传 $$）
+daemon_pids() {
+  _dp_skip="$1"
+  for _dp in /proc/[0-9]*; do
+    _dp_id="${_dp#/proc/}"
+    # 内核会放出 /proc/8350_reg 这类非进程节点（高通），必须用纯数字过滤
+    case "$_dp_id" in ''|*[!0-9]*) continue ;; esac
+    [ "$_dp_id" = "$_dp_skip" ] && continue
+    # 进程可能在这一瞬间退出，读 cmdline 要用子 shell 包一层，
+    # 否则 mksh 会把「打不开文件」的报错直接打到调用方终端上
+    _dp_cmd="$( ( tr '\0' ' ' < "$_dp/cmdline" ) 2>/dev/null )"
+    case "$_dp_cmd" in
+      # 规范路径；另外兼容「在模块目录里 sh lib/daemon.sh」的相对写法
+      *"$MODID/lib/daemon.sh"*|"sh lib/daemon.sh"*|"sh ./lib/daemon.sh"*)
+        echo "$_dp_id" ;;
+    esac
+  done
+}
+
+# 终止所有其它守护进程实例：先 TERM 给 2 秒优雅退出，不走再 KILL。
+prune_daemons() {
+  _pd_skip="$1"
+  _pd_ids="$(daemon_pids "$_pd_skip")"
+  [ -n "$_pd_ids" ] || return 0
+  _pd_list="$(echo "$_pd_ids" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  log "发现多余守护进程（$_pd_list），收敛为单实例"
+  for _pd_p in $_pd_list; do
+    kill "$_pd_p" 2>/dev/null
+  done
+  _pd_w=0
+  while [ "$_pd_w" -lt 20 ]; do
+    _pd_alive=""
+    for _pd_p in $_pd_list; do
+      [ -d "/proc/$_pd_p" ] && _pd_alive="$_pd_alive $_pd_p"
+    done
+    [ -z "$_pd_alive" ] && break
+    sleep 0.1
+    _pd_w=$((_pd_w + 1))
+  done
+  for _pd_p in $_pd_list; do
+    if [ -d "/proc/$_pd_p" ]; then
+      kill -9 "$_pd_p" 2>/dev/null && log "旧守护进程 $_pd_p 未响应 TERM，已强制终止"
+    fi
+  done
+}
+
+# 确保有且只有一个「当前代码版本」的守护进程在跑。
+# 用法：ensure_daemon   返回 0=已在运行/已启动
+ensure_daemon() {
+  _ed_build="$(daemon_build_id)"
+  _ed_pid="$(cat "$PID_FILE" 2>/dev/null)"
+  _ed_reason=""
+  if [ -n "$_ed_pid" ] && [ -d "/proc/$_ed_pid" ]; then
+    _ed_ob="$(cat "$DAEMON_BUILD_FILE" 2>/dev/null)"
+    if [ "$_ed_ob" = "$_ed_build" ]; then
+      # 版本一致，只需要清掉可能存在的多余实例。
+      # 必须把正在跑的这一个排除掉 —— 否则「校验一下守护进程」
+      # 这句调用会把健康实例杀掉，之后没人再把它拉起来。
+      prune_daemons "$_ed_pid"
+      return 0
+    fi
+    _ed_reason="代码已更新（$(echo "$_ed_ob" | cut -c1-8) -> $(echo "$_ed_build" | cut -c1-8)）"
+  else
+    _ed_reason="未检测到运行中的守护进程"
+  fi
+
+  log "$_ed_reason，启动守护进程"
+  # 陈旧实例必须先杀掉，否则新旧两个进程会互相抢挂载
+  prune_daemons ""
+  rm -rf "$DAEMON_LOCK" 2>/dev/null
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup sh "$GH_DIR/lib/daemon.sh" >/dev/null 2>&1 < /dev/null &
+  else
+    nohup sh "$GH_DIR/lib/daemon.sh" >/dev/null 2>&1 < /dev/null &
+  fi
+  # 等它写回 pid + 指纹，最多 15 秒。
+  # 不能太短：满载（刚杀掉多个抢挂载的旧实例、正在重建上万行 hosts）时，
+  # 新进程从 setsid 到写完 pid 文件可能要好几秒。
+  _ed_w=0
+  while [ "$_ed_w" -lt 150 ]; do
+    _ed_new="$(cat "$PID_FILE" 2>/dev/null)"
+    if [ -n "$_ed_new" ] && [ -d "/proc/$_ed_new" ]; then
+      _ed_nb="$(cat "$DAEMON_BUILD_FILE" 2>/dev/null)"
+      [ "$_ed_nb" = "$_ed_build" ] && return 0
+    fi
+    sleep 0.1
+    _ed_w=$((_ed_w + 1))
+  done
+  return 1
+}
+
+# 只清理「代码已过期」的守护进程（不动当前版本的实例）。
+# 给 apply_bg / action 这类会在守护进程眼皮底下改配置的入口用。
+prune_stale_daemons() {
+  _ps_build="$(daemon_build_id)"
+  _ps_file="$(cat "$DAEMON_BUILD_FILE" 2>/dev/null)"
+  [ "$_ps_file" = "$_ps_build" ] && return 0
+  prune_daemons ""
+}
+
+# 当前 /system/etc/hosts 是由哪个源挂上来的（读 mountinfo，用于诊断）
+hosts_mount_source() {
+  _hms_t="$(detect_sys_hosts 2>/dev/null)"
+  awk -v t="$_hms_t" '
+    $5 == t { print $4; exit }
+  ' /proc/self/mountinfo 2>/dev/null
+}
+
+# 原地覆写目标文件，保持 inode 不变（已有 bind 挂载才会看到新内容）。
+# 与 `cat tmp > dst` 的区别：不先把文件截断为 0，读写方不会撞见
+# 「hosts 突然变成空文件」的窗口 —— 实测多进程并发时这个窗口会让
+# 整台手机的解析瞬间全挂。
+# 用法：write_inplace <源文件> <目标文件>
+write_inplace() {
+  _wi_src="$1"
+  _wi_dst="$2"
+  [ -f "$_wi_src" ] || return 1
+  _wi_sz="$(wc -c < "$_wi_src" 2>/dev/null | tr -d ' ')"
+  case "$_wi_sz" in ''|*[!0-9]*) _wi_sz=0 ;; esac
+  [ "$_wi_sz" -gt 0 ] || return 1
+
+  if dd if="$_wi_src" of="$_wi_dst" bs=4096 conv=notrunc 2>/dev/null; then
+    # 新内容比旧内容短时，截掉尾部残留字节
+    if command -v truncate >/dev/null 2>&1; then
+      truncate -s "$_wi_sz" "$_wi_dst" 2>/dev/null
+    fi
+    _wi_now="$(wc -c < "$_wi_dst" 2>/dev/null | tr -d ' ')"
+    [ "$_wi_now" = "$_wi_sz" ] && return 0
+  fi
+
+  # 兜底：整体重写（会短暂截断，但保证内容正确）
+  cat "$_wi_src" > "$_wi_dst" 2>/dev/null
+}
 
 # ---- 配置读取 ----
 # 只起一个 awk：原来是 grep + tail + sed 三个进程，
@@ -503,8 +662,10 @@ build_merged() {
 
   # 关键：必须原地写入（保持 inode 不变）。
   # 若用 mv 替换文件，已有 bind 挂载仍指向旧 inode，新内容不会生效。
+  # 用 write_inplace 而不是 cat：后者会先把文件截断为 0，任何在这个
+  # 瞬间读 hosts 的进程（netd / 浏览器）都会看到空规则表。
   if [ -f "$_out" ]; then
-    cat "$_tmp" > "$_out" 2>/dev/null || { rm -f "$_tmp"; log "合并失败：原地写入失败"; return 1; }
+    write_inplace "$_tmp" "$_out" || { rm -f "$_tmp"; log "合并失败：原地写入失败"; return 1; }
     rm -f "$_tmp" 2>/dev/null
   else
     mv -f "$_tmp" "$_out" 2>/dev/null || { cp -f "$_tmp" "$_out"; rm -f "$_tmp"; }
@@ -675,6 +836,13 @@ mount_hosts() {
   # 挂载前最后一道闸：含 NUL 的文件挂上去等于 hosts 全空，绝不能放行
   if has_nul_bytes "$MERGED_HOSTS"; then
     log "错误：$MERGED_HOSTS 含 NUL 字节，放弃挂载（避免 hosts 变空）"
+    return 1
+  fi
+
+  # 空文件同样不能挂：并发事故里出现过「另一进程刚把文件截断为 0，
+  # 这一进程正好拿它去 bind」的情况，结果整机解析全挂。
+  if [ ! -s "$MERGED_HOSTS" ]; then
+    log "错误：$MERGED_HOSTS 为空（或不存在），放弃挂载"
     return 1
   fi
 

@@ -11,6 +11,10 @@
 MODDIR=${0%/*}
 . "$MODDIR/lib/common.sh"
 
+# 收敛陈旧实例：旧代码守护进程会在 20 秒内把挂载改回旧路径，
+# 让刚才的更新白做。
+prune_stale_daemons
+
 echo "================================"
 echo "  GitHub Hosts 加速  $(grep '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)"
 echo "================================"
@@ -65,5 +69,13 @@ fi
 echo ""
 echo "本次运行日志："
 tail -n +$((_log_from + 1)) "$LOG_FILE" 2>/dev/null | tail -n 40
+echo ""
+
+# 守护进程：保证跑的是当前代码版本，且只有一个实例
+if ensure_daemon >/dev/null 2>&1; then
+  echo "[守护] 运行中（PID $(cat "$PID_FILE" 2>/dev/null)）"
+else
+  echo "[守护] [警告] 未能启动，自动更新与挂载自愈将不可用"
+fi
 echo ""
 exit $_rc
