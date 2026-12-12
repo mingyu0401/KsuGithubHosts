@@ -223,9 +223,32 @@ build_merged_overlay() {
 
   {
     if [ -n "$_rd" ]; then
-      echo "$_rd" | while read -r _d; do
-        [ -n "$_d" ] && printf '127.0.0.1\t%s\n' "$_d"
-      done
+      # 回环地址必须按 vhost 表逐个域名分配，绝不能用统一的 127.0.0.1。
+      #
+      # 事故记录：这里原来写死 127.0.0.1，导致叠加模式下 49 个域名全部
+      # 落在同一个地址，把 vhost 分组（127.0.0.1/3/5/9/10/12/30…）彻底作废，
+      # 中继开的那 30 个监听等于白开。浏览器看到所有域名解析到同一 IP、
+      # 证书 SAN 又互相重叠，就会把不同域名合并进同一条 HTTP/2 连接；
+      # 中继是透明 TCP 转发，只在握手时读一次 SNI，无法按 :authority 再分流。
+      # 于是 github.com 的请求可能被送进 avatars 那条连接（上游 185.199.110.133），
+      # Fastly 直接回「unknown domain: github.com」—— 这就是偶发报错的来源。
+      # 顺带所有请求挤在一条连接上互相排队，下载速度也从 10MB/s 掉到几十 KB/s。
+      #
+      # 独占模式下 build_merged() 本来就是这么做的，这里必须与它一致。
+      printf '%s\n' "$_rd" > "$STATE_DIR/.relay_hosts_ov" 2>/dev/null
+      if [ -f "$RELAY_VHOST" ]; then
+        awk '
+          NR == FNR {
+            if ($1 ~ /^#/) next
+            for (i = 2; i <= NF; i++) vmap[$i] = $1
+            next
+          }
+          NF { printf "%s\t%s\n", (($1 in vmap) ? vmap[$1] : "127.0.0.1"), $1 }
+        ' "$RELAY_VHOST" "$STATE_DIR/.relay_hosts_ov" 2>/dev/null
+      else
+        awk 'NF { printf "127.0.0.1\t%s\n", $1 }' "$STATE_DIR/.relay_hosts_ov" 2>/dev/null
+      fi
+      rm -f "$STATE_DIR/.relay_hosts_ov" 2>/dev/null
     fi
     if [ "$(conf_get CUSTOM_HOSTS_ENABLE 1)" = "1" ] && [ -f "$CUSTOM_HOSTS" ]; then
       grep -vE '^[[:space:]]*(#|$)' "$CUSTOM_HOSTS" 2>/dev/null
