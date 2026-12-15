@@ -2,7 +2,7 @@
 # ============================================================
 #  更新脚本：按源注册表拉取最新 GitHub hosts 规则
 #
-#  源定义在 conf/sources.prop（内置两个源 + WebUI 添加的自定义源）。
+#  源定义在 conf/sources.prop（内置四个源 + WebUI 添加的自定义源）。
 #  只下载【当前选中的源】：
 #    默认模式        只下载 ACTIVE_SOURCE 这一个
 #    hosts 优选模式  下载 SELECTED_SOURCES 里的全部

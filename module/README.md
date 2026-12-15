@@ -86,10 +86,12 @@ ID|名称|校验标记|URL列表|类型
 | `URL列表` | 空格分隔，按顺序尝试，第一个通过校验的即采用 |
 | `类型` | `builtin` 不可删除；`custom` 可在 WebUI 删除 |
 
-内置两个源：
+内置四个源：
 
 - **ineo6/hosts** —— 域名覆盖广，但 IP 不保证对应该域名
 - **GitHub520** —— 每个「域名 → IP」都来自 DNS 解析并做过连通性测试（默认源）
+- **godfather1103/github-hosts** —— 定时更新的 GitHub 常用域名 hosts
+- **ittuann/GitHub-IP-hosts** —— 每周自动维护，每个域名给出多个实测 IP
 
 WebUI「添加自定义源」填名称 + hosts 文件地址即可，添加时会自动拉取验证一次，
 拉不到会撤销，不会留下空源。
@@ -210,6 +212,8 @@ webroot/add_source.sh       添加自定义源
 webroot/del_source.sh       删除自定义源
 hosts/src_ineo6.txt        源一规则（ineo6/hosts）
 hosts/src_github520.txt    源二规则（GitHub520）
+hosts/src_godfather.txt    源三规则（godfather1103/github-hosts）
+hosts/src_ittuann.txt      源四规则（ittuann/GitHub-IP-hosts）
 hosts/custom_hosts.txt     自定义附加规则
 hosts/relay_deny_ips.txt   中继拒绝列表
 hosts/relay_domains.txt    中继域名清单（由选中源生成，同时是白名单来源）

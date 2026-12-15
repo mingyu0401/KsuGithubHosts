@@ -898,7 +898,7 @@ validate_hosts() {
   [ -s "$_f" ] || { echo "文件为空"; return 1; }
   if [ "$_marker" != "-" ]; then
     grep -q "$_marker" "$_f" 2>/dev/null || { echo "缺少 $_marker 标记"; return 1; }
-    grep -q "Host End" "$_f" 2>/dev/null || { echo "缺少 Host End 标记"; return 1; }
+    grep -qiE 'hosts?[[:space:]]+end' "$_f" 2>/dev/null || { echo "缺少 Host End 标记"; return 1; }
     grep -qE '^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+github\.com' "$_f" 2>/dev/null || { echo "缺少 github.com 记录"; return 1; }
   fi
   # 拒绝 HTML 页面

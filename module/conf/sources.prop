@@ -19,3 +19,9 @@ ineo6|ineo6/hosts|GitHub Host Start|https://raw.githubusercontent.com/ineo6/host
 
 # 源二：521xueweihan/GitHub520 —— 每个「域名 -> IP」都来自 DNS 解析并做过连通性测试
 github520|GitHub520|GitHub520 Host Start|https://raw.hellogithub.com/hosts https://raw.githubusercontent.com/521xueweihan/GitHub520/main/hosts https://fastly.jsdelivr.net/gh/521xueweihan/GitHub520@main/hosts https://gcore.jsdelivr.net/gh/521xueweihan/GitHub520@main/hosts https://github.com/521xueweihan/GitHub520/raw/main/hosts|builtin
+
+# 源三：godfather1103/github-hosts —— 定时更新的 GitHub 常用域名 hosts
+godfather|godfather1103/github-hosts|GitHub Host Start|https://raw.githubusercontent.com/godfather1103/github-hosts/master/hosts https://fastly.jsdelivr.net/gh/godfather1103/github-hosts@master/hosts https://gcore.jsdelivr.net/gh/godfather1103/github-hosts@master/hosts https://github.com/godfather1103/github-hosts/raw/master/hosts https://gitee.com/godfather1103/github-hosts/raw/master/hosts|builtin
+
+# 源四：ittuann/GitHub-IP-hosts —— 每周自动维护，每个域名给出多个实测 IP
+ittuann|ittuann/GitHub-IP-hosts|GitHub IP hosts Start|https://raw.githubusercontent.com/ittuann/GitHub-IP-hosts/main/hosts https://fastly.jsdelivr.net/gh/ittuann/GitHub-IP-hosts@main/hosts https://gcore.jsdelivr.net/gh/ittuann/GitHub-IP-hosts@main/hosts https://github.com/ittuann/GitHub-IP-hosts/raw/main/hosts|builtin
