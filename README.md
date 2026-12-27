@@ -63,7 +63,8 @@ go test ./...
 
 ## 打包安装
 
-把 `module/` 下的内容打包为 zip（文件在压缩包根目录），用 KernelSU 管理器安装。
+运行 `python make_zip.py`：读取 `module/module.prop` 的版本号，把 `module/` 下的内容打包为
+`Downloads\KsuGithubHosts-<版本>.zip`（文件在压缩包根目录），用 KernelSU 管理器安装。
 
 免重启生效：
 

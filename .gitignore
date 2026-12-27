@@ -11,3 +11,10 @@ module/update
 # 构建产物
 relay_src/access_relay
 relay_src/*.test
+
+# 本地专用（调试探针、参考资料、旧笔记），不纳入版本控制
+.probe/
+ref/
+.workbuddy/
+.claude/
+__pycache__/
