@@ -46,8 +46,7 @@ if [ "$(conf_get RELAY_ENABLE 1)" = "1" ]; then
     if relay_selftest api.github.com; then
       log "service：中继自检通过（api.github.com 经 127.0.0.1 可达）"
     else
-      log "service：中继自检失败，关闭中继模式以免 hosts 指向不可用地址"
-      stop_relay
+      log "service：api.github.com 自检失败，保留中继供其他域名和后续请求使用"
     fi
   else
     log "service：中继启动失败"

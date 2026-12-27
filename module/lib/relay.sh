@@ -139,14 +139,18 @@ relay_cmdline() {
 # ---- 中继输入文件的指纹 ----
 # 中继把绑定表/分组表/白名单在启动时读进内存，之后不再重读。
 # 所以「文件内容变了但进程没重启」= hosts 按新表写地址、中继按旧表转发，
-# 表现为换源/优选完成后仍然不通。用 mtime:size 判断内容是否变过。
+# 按内容判断规则是否变化，定时更新重写相同规则时保留连接。
 relay_signature() {
-  for _rs_f in "$RELAY_PINNED_IPS" "$RELAY_VHOST" "$RELAY_ALLOWLIST"; do
-    _rs_s="$(stat -c '%Y:%s' "$_rs_f" 2>/dev/null)"
+  for _rs_f in "$RELAY_PINNED_IPS" "$RELAY_VHOST" "$RELAY_ALLOWLIST" "$RELAY_DENY_IPS"; do
+    _rs_s="$(sha256sum "$_rs_f" 2>/dev/null)"
+    _rs_s="${_rs_s%% *}"
     [ -z "$_rs_s" ] && _rs_s="-"
     printf '%s|' "$_rs_s"
   done
-  printf '\n'
+  printf '%s|%s|%s|%s|%s|%s\n' \
+    "$(stat -c '%i:%Y:%s' "$RELAY_BIN" 2>/dev/null)" \
+    "$(conf_get RELAY_HTTP 127.0.0.1:80)" "$(conf_get RELAY_HTTPS 127.0.0.1:443)" \
+    "$(conf_get RELAY_VERBOSE 1)" "$(conf_get RELAY_ALLOWLIST_ENABLE 1)" "$(conf_get RELAY_DENY_ENABLE 1)"
 }
 
 # ---- 运行中的实例是否带上了绑定表 ----
@@ -318,8 +322,26 @@ kill_all_relays() {
   return 1
 }
 
+# 守护巡检、手动应用和后台更新可能同时启停中继。锁随调用进程退出而释放。
+with_relay_lock() (
+  if command -v flock >/dev/null 2>&1; then
+    flock -x 9 || return 1
+  else
+    for _lock_busybox in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox; do
+      [ -x "$_lock_busybox" ] || continue
+      "$_lock_busybox" flock -x 9 || return 1
+      break
+    done
+  fi
+  "$@"
+) 9>> "$STATE_DIR/relay.lock"
+
 # ---- 启动中继 ----
 start_relay() {
+  with_relay_lock start_relay_locked
+}
+
+start_relay_locked() {
   [ "$(conf_get RELAY_ENABLE 1)" = "1" ] || { log "RELAY_ENABLE 不为 1，跳过中继启动"; return 0; }
   [ -x "$RELAY_BIN" ] || { log "中继启动失败：缺少可执行文件 $RELAY_BIN"; return 1; }
 
@@ -398,9 +420,9 @@ start_relay() {
 
   # 用 setsid 脱离当前会话，避免被调用方 shell 退出时连带终止
   if command -v setsid >/dev/null 2>&1; then
-    setsid nohup "$RELAY_BIN" $_args >> "$RELAY_LOG" 2>&1 < /dev/null &
+    setsid nohup "$RELAY_BIN" $_args 9>&- >> "$RELAY_LOG" 2>&1 < /dev/null &
   else
-    nohup "$RELAY_BIN" $_args >> "$RELAY_LOG" 2>&1 < /dev/null &
+    nohup "$RELAY_BIN" $_args 9>&- >> "$RELAY_LOG" 2>&1 < /dev/null &
   fi
   _pid=$!
 
@@ -441,7 +463,7 @@ start_relay() {
         rm -f "$RELAY_PID" 2>/dev/null
         if [ "${_relay_vh_retried:-0}" = "0" ]; then
           _relay_vh_retried=1
-          start_relay && return 0
+          start_relay_locked && return 0
         fi
         return 1
       fi
@@ -463,6 +485,10 @@ start_relay() {
 
 # ---- 停止中继 ----
 stop_relay() {
+  with_relay_lock stop_relay_locked
+}
+
+stop_relay_locked() {
   kill_all_relays
   rm -f "$RELAY_ALIVE" 2>/dev/null
   log "中继已停止"

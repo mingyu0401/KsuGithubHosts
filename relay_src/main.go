@@ -43,7 +43,8 @@ const (
 	// 按顺序试地址，但累计耗时超过这个值就放弃并返回错误，
 	// 避免「每个地址都卡满超时」把客户端拖死（实测 8 个地址 × 6 秒 = 48 秒）。
 	// 10 秒足够试过 4 个候选地址并落到能用的那个，客户端也还能接受。
-	pinnedDialBudget = 10 * time.Second
+	pinnedDialBudget     = 10 * time.Second
+	pinnedAttemptTimeout = 2500 * time.Millisecond
 
 	badIPDuration  = 3 * time.Minute
 	goodIPDuration = 10 * time.Minute
@@ -526,7 +527,7 @@ func main() {
 	denyFile := flag.String("deny", "", "file with addresses that must never be used as upstream, "+
 		"one \"IP\" (all domains) or \"domain IP\" (one domain) per line")
 	pinnedFile := flag.String("pinned", "", "non-optimal mode: file with strictly bound \"domain IP\" lines; "+
-		"the relay then skips DoH/UDP resolution and probing and only uses these addresses")
+		"the relay skips DoH/UDP resolution and tries only these addresses")
 	vhostFile := flag.String("vhost", "", "file with \"local-address domain [domain...]\" lines; the relay "+
 		"additionally listens on every listed loopback address. Domains with different upstreams must not "+
 		"share one local address: browsers reuse an existing HTTP/2 connection for another host that "+
@@ -548,7 +549,8 @@ func main() {
 	allowPrivate := flag.Bool("allow-private", false, "allow private/loopback addresses as upstream")
 	flag.Parse()
 
-	log.SetFlags(log.Ldate | log.Ltime | log.LUTC)
+	time.Local = time.FixedZone("CST", 8*60*60)
+	log.SetFlags(log.Ldate | log.Ltime)
 
 	if *optimizeIn != "" {
 		if *optimizeOut == "" {
@@ -761,6 +763,11 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 		domain, initial, err = readClientHello(reader)
 	} else {
 		domain, initial, err = readHTTPHost(reader)
+		// Replay the HTTP headers only after selecting an upstream. Sending
+		// them during a TLS probe rejects valid HTTP replies and can retry a
+		// request the upstream has already handled.
+		reader = bufio.NewReader(io.MultiReader(bytes.NewReader(initial), reader))
+		initial = nil
 	}
 	if err != nil {
 		r.logf("request rejected: %v", err)
@@ -795,7 +802,10 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 		_ = client.SetDeadline(time.Time{})
 		_ = upstream.SetDeadline(time.Time{})
 		r.logf("relay %s via %s (non-optimal)", domain, upstream.RemoteAddr())
-		relayStreams(reader, client, upstream)
+		delivered := relayStreams(reader, client, upstream)
+		if ip := upstreamIP(upstream); ip != nil && delivered >= minHealthyUpstreamBytes {
+			markGood(net.JoinHostPort(domain, strconv.Itoa(port)), ip)
+		}
 		return
 	}
 
@@ -1130,58 +1140,30 @@ func dialIPs(ctx context.Context, ips []net.IP, port int, allowPrivate bool) (ne
 	return dialUpstream(ctx, "", ips, port, nil, allowPrivate, nil)
 }
 
-// dialPinned dials the strictly bound addresses in order, without racing or
-// probing. It exists for non-optimal mode, where the user explicitly wants
-// "域名 -> IP" bound exactly as the upstream hosts sources declare.
-//
-// 与 dialUpstream 的区别：
-//   - 不并发竞速：按绑定顺序逐个尝试；
-//   - 不做 TLS 探测：TCP 连上就转发，不读第一个 record 判断。
-//
-// 仍然保留拨号超时与 deny 列表：前者防止连不上时无限挂起，
-// 后者是安全网（实测 Fastly 边缘会返回错误页），与是否选优无关。
-// orderPinnedCandidates decides the order to try bound addresses in.
-//
-// 这不是「优选」：不测速、不比较不同源的优劣，只是在同一个域名已经绑定过的
-// 地址之间排个先后。
-//   · 最近确认可用的地址排前面（markGood 缓存 10 分钟）；
-//   · 判定连不上的地址跳过（blacklist 缓存 3 分钟）；
-//   · 全都不可知、或全被拉黑时退回配置顺序 —— 宁可慢，也不能因为黑名单
-//     把整张表判死。
-//
-// 为什么必要：实测一批 GitHub 边缘 IP 会被同时 TCP 屏蔽，而主源的地址往往
-// 排在前面。若每次请求都从第一个地址开始试，每个请求都要白等 5 秒 × 死地址数，
-// 一个页面几十个请求足以把浏览器拖到超时。
-func orderPinnedCandidates(domain string, ips []net.IP) []net.IP {
+// Try recently successful addresses first and recent failures last.
+func orderPinnedCandidates(healthKey string, ips []net.IP) []net.IP {
 	preferred := make([]net.IP, 0, len(ips))
 	rest := make([]net.IP, 0, len(ips))
+	failed := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
-		if isKnownGood(domain, ip) {
+		switch {
+		case isBlacklisted(healthKey, ip):
+			failed = append(failed, ip)
+		case isKnownGood(healthKey, ip):
 			preferred = append(preferred, ip)
-		} else {
+		default:
 			rest = append(rest, ip)
 		}
 	}
-	if len(preferred) > 0 {
-		return append(preferred, rest...)
-	}
-
-	filtered := make([]net.IP, 0, len(rest))
-	for _, ip := range rest {
-		if !isBlacklisted(domain, ip) {
-			filtered = append(filtered, ip)
-		}
-	}
-	if len(filtered) == 0 {
-		return rest
-	}
-	return filtered
+	return append(append(preferred, rest...), failed...)
 }
 
 func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, allowPrivate bool, denied *DeniedIPs, domain string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, pinnedDialBudget)
+	defer cancel()
 	var lastErr error
-	deadline := time.Now().Add(pinnedDialBudget)
-	for _, ip := range orderPinnedCandidates(domain, ips) {
+	healthKey := net.JoinHostPort(domain, strconv.Itoa(port))
+	for _, ip := range orderPinnedCandidates(healthKey, ips) {
 		if !validUpstreamIP(ip, allowPrivate) {
 			continue
 		}
@@ -1191,9 +1173,9 @@ func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, all
 		// 预算用完就别再往下试了。绑定表里可能有七八个地址，
 		// 若全部处于「TCP 通、TLS 无响应」状态，逐个等超时会让客户端
 		// 一直转圈（浏览器表现为「响应时间过长」）。
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil {
 			if lastErr == nil {
-				lastErr = errors.New("pinned dial budget exhausted")
+				lastErr = ctx.Err()
 			}
 			break
 		}
@@ -1203,16 +1185,17 @@ func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, all
 		// TCP 三次握手照常完成，客户端发完 ClientHello 后上游一个字节都不回。
 		// 只做 dial 会把这个地址判成「可用」，于是客户端的握手字节被转过去后
 		// 双方一起干等，用户看到的就是长时间转圈。
-		// probeUpstream 会读回 TLS record header 并区分 Handshake / Alert，
-		// 只有真的回了 ServerHello 才算这个地址能用。
-		conn, err := probeUpstream(ctx, ip, port, initial)
+		// 每个地址的 TCP 和 TLS 共用次级预算，给同域候选留出尝试时间。
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, pinnedAttemptTimeout)
+		conn, err := probeUpstream(attemptCtx, ip, port, initial)
+		cancelAttempt()
 		if err != nil {
-			// 连不上或 TLS 不通都记 3 分钟，期间不再重复白等。
-			blacklist(domain, ip)
+			if ctx.Err() == nil {
+				blacklist(healthKey, ip)
+			}
 			lastErr = fmt.Errorf("%s: %w", ip, err)
 			continue
 		}
-		markGood(domain, ip)
 		return conn, nil
 	}
 	if lastErr == nil {
@@ -1315,14 +1298,14 @@ type upstreamAttempt struct {
 // 让浏览器看到 "Whoa there! You have sent an invalid request."。
 var errTLSAlert = errors.New("upstream returned TLS alert (node does not serve this hostname)")
 
-// probeUpstream dials one candidate and verifies it actually serves the
-// requested hostname by inspecting the first TLS record it sends back.
+// probeUpstream dials one candidate and, for TLS, checks whether it returns
+// a complete handshake record before handing the connection to the client.
 //
 // 只读 1 个字节就判定成功是不够的：GitHub 的任何边缘节点收到 ClientHello
 // 都会立刻回一个字节 —— 包括「我不服务这个域名」的 TLS alert（ContentType
 // 0x15）。实测这会让 api.github.com 的节点被当成 github.com 的可用节点，
 // 浏览器拿到 "Whoa there! You have sent an invalid request."。
-// 因此必须读满 TLS record header 并确认 ContentType 是 Handshake(0x16)。
+// 单独收到 Handshake(0x16) 的头也可能在内容到达前断线。
 func probeUpstream(ctx context.Context, ip net.IP, port int, initial []byte) (net.Conn, error) {
 	address := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
@@ -1333,7 +1316,11 @@ func probeUpstream(ctx context.Context, ip net.IP, port int, initial []byte) (ne
 	if len(initial) == 0 {
 		return conn, nil
 	}
-	_ = conn.SetDeadline(time.Now().Add(upstreamFirstByteTimeout))
+	deadline := time.Now().Add(upstreamFirstByteTimeout)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	_ = conn.SetDeadline(deadline)
 	if _, err = conn.Write(initial); err != nil {
 		conn.Close()
 		return nil, err
@@ -1346,19 +1333,27 @@ func probeUpstream(ctx context.Context, ip net.IP, port int, initial []byte) (ne
 		return nil, fmt.Errorf("no response within %s", upstreamFirstByteTimeout)
 	}
 
-	switch head[0] {
-	case tlsContentTypeHandshake:
-		// 正常：ServerHello 即将到来，节点确实在服务这个域名
-	case tlsContentTypeAlert:
+	if head[0] == tlsContentTypeAlert {
 		conn.Close()
 		return nil, errTLSAlert
-	default:
+	}
+	if head[0] != tlsContentTypeHandshake {
 		conn.Close()
 		return nil, fmt.Errorf("unexpected TLS content type 0x%02x", head[0])
 	}
 
+	length := int(binary.BigEndian.Uint16(head[3:5]))
+	if head[1] != 3 || length == 0 || length > 16*1024 {
+		conn.Close()
+		return nil, errors.New("invalid upstream TLS handshake record")
+	}
+	record := append(head, make([]byte, length)...)
+	if _, err = io.ReadFull(conn, record[len(head):]); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("incomplete upstream TLS handshake record: %w", err)
+	}
 	_ = conn.SetDeadline(time.Time{})
-	return &prefixedConn{Conn: conn, pending: head}, nil
+	return &prefixedConn{Conn: conn, pending: record}, nil
 }
 
 func drainAttempts(results <-chan upstreamAttempt, remaining int) {

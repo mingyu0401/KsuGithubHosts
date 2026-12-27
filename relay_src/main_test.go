@@ -400,7 +400,7 @@ func TestProbeUpstreamAcceptsHandshake(t *testing.T) {
 	}
 	defer ln.Close()
 
-	header := []byte{0x16, 0x03, 0x03, 0x00, 0x2a}
+	header := []byte{0x16, 0x03, 0x03, 0x00, 0x07}
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -420,13 +420,41 @@ func TestProbeUpstreamAcceptsHandshake(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// 探测读掉的 5 字节必须回放，不能丢
-	got := make([]byte, len(header))
+	// 探测读掉的完整记录必须回放。
+	want := append(header, []byte("payload")...)
+	got := make([]byte, len(want))
 	if _, err := io.ReadFull(conn, got); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got, header) {
-		t.Fatalf("probe consumed bytes were not replayed: got %x want %x", got, header)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("probe consumed bytes were not replayed: got %x want %x", got, want)
+	}
+}
+
+func TestProbeUpstreamRejectsTruncatedHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.ReadFull(conn, make([]byte, len("hello")))
+		_, _ = conn.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x07, 0x02})
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	conn, err := probeUpstream(context.Background(), addr.IP, addr.Port, []byte("hello"))
+	if err == nil {
+		conn.Close()
+		t.Fatal("accepted a TLS handshake record cut short")
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected truncated record error, got %v", err)
 	}
 }
 
@@ -636,7 +664,7 @@ func TestSeedFallbackWhenResolveFails(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x2a})
+				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x02})
 				time.Sleep(200 * time.Millisecond)
 			}(conn)
 		}
@@ -737,7 +765,7 @@ func TestRelayRetriesAfterCandidatesFail(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x2a})
+				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x02})
 				time.Sleep(200 * time.Millisecond)
 			}(conn)
 		}
@@ -874,7 +902,7 @@ func TestDialPinnedUsesBoundAddressInOrder(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x05}, []byte("ok")...))
+				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x02}, []byte("ok")...))
 			}(conn)
 		}
 	}()
@@ -918,7 +946,7 @@ func TestDialPinnedSkipsDenied(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x05}, []byte("ok")...))
+				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x02}, []byte("ok")...))
 			}(conn)
 		}
 	}()
@@ -934,6 +962,38 @@ func TestDialPinnedSkipsDenied(t *testing.T) {
 		t.Fatalf("expected the non-denied bound address to be used, got %v", err)
 	}
 	conn.Close()
+}
+
+func TestRelayPinnedHTTPForwardsRequest(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil || req.Host != "github.com" || req.Method != "POST" || string(body) != "hello" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	addr := upstream.Listener.Addr().(*net.TCPAddr)
+	pinned := NewPinnedIPs()
+	pinned.Add("github.com", addr.IP.String())
+	relay := &Relay{pinned: pinned, allowPrivate: true}
+
+	client, server := net.Pipe()
+	defer client.Close()
+	go relay.handle(server, addr.Port, false)
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: github.com\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("unexpected response: %s", resp.Status)
+	}
 }
 
 // TestRelayNonOptimalSkipsResolution 验证非优选模式完全不调用解析器。
@@ -953,7 +1013,7 @@ func TestRelayNonOptimalSkipsResolution(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x05}, []byte("served-by-pinned-upstream")...))
+				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x19}, []byte("served-by-pinned-upstream")...))
 			}(conn)
 		}
 	}()
@@ -1145,7 +1205,7 @@ func TestDialUpstreamSkipsDeniedIP(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x2a})
+				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x02})
 				time.Sleep(200 * time.Millisecond)
 			}(conn)
 		}
@@ -1181,7 +1241,7 @@ func TestDialUpstreamUsesNonDeniedCandidate(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x2a})
+				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x02})
 				time.Sleep(200 * time.Millisecond)
 			}(conn)
 		}
