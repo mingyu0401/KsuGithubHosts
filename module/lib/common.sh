@@ -164,6 +164,39 @@ log_rotate() {
 }
 
 # ============================================================
+#  健康探测进程状态
+#
+#  不能只看 state 文件里的 PID 是否存在：探测进程被强杀（模块更新、
+#  系统回收）后 state 会残留旧 PID，之后这个 PID 可能被别的进程复用，
+#  页面就会永远显示「探测中」、按钮一直禁用，还留下 .tmp/.rows 垃圾文件。
+#  这里核对 /proc/<pid>/cmdline 确实是 health_probe.sh，并限制 state 年龄
+#  （防止探测真的卡死时永远占着单实例标记）。
+# ============================================================
+health_probe_running() {
+  [ -f "$HEALTH_PROBE_STATE" ] || return 1
+  _hpr_pid=""
+  { read -r _hpr_pid < "$HEALTH_PROBE_STATE"; } 2>/dev/null
+  case "$_hpr_pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ -d "/proc/$_hpr_pid" ] || return 1
+  case "$(tr '\0' ' ' < "/proc/$_hpr_pid/cmdline" 2>/dev/null)" in
+    *health_probe.sh*) : ;;
+    *) return 1 ;;
+  esac
+  _hpr_now="$(date +%s 2>/dev/null)"
+  _hpr_mt="$(stat -c '%Y' "$HEALTH_PROBE_STATE" 2>/dev/null | tr -d ' ')"
+  case "$_hpr_now" in ''|*[!0-9]*) return 0 ;; esac
+  case "$_hpr_mt" in ''|*[!0-9]*) return 0 ;; esac
+  [ $((_hpr_now - _hpr_mt)) -le "${1:-600}" ]
+}
+
+# 探测没有在跑时，清掉失效的 state 与上一轮被杀留下的临时文件。
+health_probe_clean_stale() {
+  if ! health_probe_running 2>/dev/null; then
+    rm -f "$HEALTH_PROBE_STATE" "$HEALTH_PROBE.tmp" "$HEALTH_PROBE.rows" "$HEALTH_PROBE.new" 2>/dev/null
+  fi
+}
+
+# ============================================================
 #  后台应用任务
 #
 #  ksu.exec 是同步阻塞的（管理器新建 root shell、等命令结束再回调），

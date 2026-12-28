@@ -24,24 +24,26 @@ done
 [ -z "$MODDIR" ] && MODDIR="${0%/*}/.."
 . "$MODDIR/lib/common.sh"
 
-# 单实例：探测进行中时再次触发直接退出（state 文件里的 PID 还活着就别重跑）
-if [ -f "$HEALTH_PROBE_STATE" ]; then
-  _hp_pid=""
-  { read -r _hp_pid < "$HEALTH_PROBE_STATE"; } 2>/dev/null
-  case "$_hp_pid" in
-    ''|*[!0-9]*) : ;;
-    *) [ -d "/proc/$_hp_pid" ] && exit 0 ;;
-  esac
+# 单实例：探测进行中时再次触发直接退出（health_probe_running 会核对 cmdline，
+# 不会把残留 state 里的旧 PID / 被复用的 PID 当成还在跑）。
+if health_probe_running; then
+  exit 0
 fi
+# 上一轮被强杀留下的临时文件先清掉，避免旧 .rows 混进本轮结果。
+rm -f "$HEALTH_PROBE.tmp" "$HEALTH_PROBE.rows" "$HEALTH_PROBE.new" 2>/dev/null
 echo "$$" > "$HEALTH_PROBE_STATE" 2>/dev/null
 chown 0:0 "$HEALTH_PROBE_STATE" 2>/dev/null
 chmod 0644 "$HEALTH_PROBE_STATE" 2>/dev/null
 
 _hp_cleanup() {
-  [ "$(cat "$HEALTH_PROBE_STATE" 2>/dev/null)" = "$$" ] && rm -f "$HEALTH_PROBE_STATE" 2>/dev/null
+  if [ "$(cat "$HEALTH_PROBE_STATE" 2>/dev/null)" = "$$" ]; then
+    rm -f "$HEALTH_PROBE_STATE" "$HEALTH_PROBE.tmp" "$HEALTH_PROBE.rows" "$HEALTH_PROBE.new" 2>/dev/null
+  fi
   return 0
 }
-trap '_hp_cleanup' EXIT INT TERM
+trap '_hp_cleanup' EXIT
+trap '_hp_cleanup; exit 130' INT
+trap '_hp_cleanup; exit 143' TERM
 
 # 读绑定表为「域名 IP」对。跳过注释/空行/畸形行（IP 字段非法会让
 # curl --resolve 报错，进而把整轮探测拖满超时）。

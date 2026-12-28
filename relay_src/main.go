@@ -30,23 +30,47 @@ const (
 
 	maxUpstreamCandidates = 6
 
-	// 上游 TLS 首包等待时间。
-	// ServerHello 正常在几十毫秒内到达，跨境链路也很少超过 1 秒。
-	// 原来设 6 秒，遇到「TCP 能连、TLS 被阻断」的地址时，每个地址都要等满 6 秒；
-	// 一个域名绑 8 个地址就是 48 秒，客户端早就超时了（浏览器报「响应时间过长」）。
-	// 收紧到 1.5 秒是为了在 10 秒预算内能轮换到 6 个以上地址 ——
-	// 实测本网络对被封域名是「高频随机丢包 + TLS 阻断」，单地址命中率很低，
-	// 快速轮换比死等一个地址更有机会碰到能用的那条。
-	upstreamFirstByteTimeout = 1500 * time.Millisecond
+	// 上游 TLS 首包（ServerHello 记录）等待时间。
+	// 实测本网络到 GitHub 边缘的 RTT 在 200~600ms 波动，慢的时候首包要 600ms 以上，
+	// 原来 1.5 秒对慢链路偏紧：还没等回包就被判死、拉黑，下次又轮到这个地址。
+	// 放宽到 2.5 秒，给慢链路留余量；真正被阻断的地址会在下面 probeFlightTimeout
+	// 内以「握手不完整」被识别，不再只靠首包时间一刀切。
+	upstreamFirstByteTimeout = 2500 * time.Millisecond
+
+	// 读完 ServerHello 之后，继续读服务端握手剩余部分（Certificate / Finished 等）
+	// 的时间窗口。实测可用节点在 ServerHello 后 300~600ms 内会把后续 flight 发完，
+	// 1.5 秒足够；超过这个窗口仍凑不够字节就判定「握手不完整」，拉黑该地址。
+	probeFlightTimeout = 1500 * time.Millisecond
+
+	// 读后续记录时单次等待的静默间隔。服务端 flight 是一串记录连续到达的，
+	// 中间停顿超过这个值说明要么已经发完（会话恢复等小 flight），要么被掐断。
+	probeQuietGap = 350 * time.Millisecond
+
+	// 服务端完整握手 flight 至少应有这么多字节（含 ServerHello）。
+	// 实测 github.com 各边缘节点完整 flight 约 3KB 起（证书链），
+	// 只回了 ServerHello（~100 字节）或只多回一个加密记录就被掐断的节点必须判失败 ——
+	// 这正是「中继日志显示已转发、浏览器却一直转圈」的根因。
+	probeMinFlightBytes = 2048
+	// 静默间隔到达时，非会话恢复的 TLS 1.3 链路至少已收到这么多字节才接受
+	// （覆盖证书链偏小的域名；被掐在第一个加密记录 ~570 字节的仍会被拒绝）。
+	probeMinQuietBytes = 1024
+	// 会话恢复（ServerHello 带 pre_shared_key）时服务端 flight 本来就只有
+	// ServerHello + 少量加密记录，静默后达到这个字节数即接受。
+	probeMinResumeBytes = 150
 
 	// 严格绑定模式的单次请求总预算。
-	// 按顺序试地址，但累计耗时超过这个值就放弃并返回错误，
-	// 避免「每个地址都卡满超时」把客户端拖死（实测 8 个地址 × 6 秒 = 48 秒）。
-	// 10 秒足够试过 4 个候选地址并落到能用的那个，客户端也还能接受。
-	pinnedDialBudget     = 10 * time.Second
-	pinnedAttemptTimeout = 2500 * time.Millisecond
+	// 错峰并发竞速（见 dialPinned），总预算覆盖首包 2.5s + flight 1.5s 的最坏单次探测
+	// 再多一轮余量；超过就放弃并返回错误，避免把客户端拖死。
+	pinnedDialBudget     = 12 * time.Second
+	pinnedAttemptTimeout = 4500 * time.Millisecond
+	// 非优选模式候选地址的错峰间隔：按绑定顺序依次延后启动，
+	// 前一个地址先跑，只有它还没成功才轮到下一个。
+	pinnedStaggerDelay = 600 * time.Millisecond
 
-	badIPDuration  = 3 * time.Minute
+	// 被判定失败的地址拉黑时长。校园网对 GitHub 边缘是分钟级轮换封锁，
+	// 3 分钟太长：地址恢复后还要被晾很久，期间只能落到更差的候选。
+	// 缩短到 45 秒，既避开当前这轮封锁，又能在下一轮及时用回好地址。
+	badIPDuration  = 45 * time.Second
 	goodIPDuration = 10 * time.Minute
 
 	// 心跳间隔：进程正常时每 15 秒刷新一次 alive 文件。
@@ -792,7 +816,8 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 			r.logf("non-optimal mode: %s has no bound address", domain)
 			return
 		}
-		// 不并发、不选优：按绑定顺序取第一个可用地址，直连即可。
+		// 不做 DNS 解析、不按测速选优：只按绑定顺序错峰竞速取第一个可用地址，
+		// 候选全部来自绑定表。
 		upstream, err := dialPinned(ctx, pinned, port, initial, r.allowPrivate, r.denied, domain)
 		if err != nil {
 			r.logf("non-optimal connect %s: %v", domain, err)
@@ -1158,11 +1183,17 @@ func orderPinnedCandidates(healthKey string, ips []net.IP) []net.IP {
 	return append(append(preferred, rest...), failed...)
 }
 
+// dialPinned 在非优选模式下从绑定表里找出第一个可用地址。
+// 候选按绑定顺序错峰启动（第 i 个延后 i*pinnedStaggerDelay）：
+// 前一个地址先探，只有它还没成功才轮到下一个，既保留绑定顺序的优先级，
+// 又避免「前两个地址都卡满超时、后面的好地址根本没机会试」——
+// 实测 11 个候选逐个串行试，2.5s × 4 就把 10s 预算耗光了。
 func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, allowPrivate bool, denied *DeniedIPs, domain string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, pinnedDialBudget)
 	defer cancel()
-	var lastErr error
 	healthKey := net.JoinHostPort(domain, strconv.Itoa(port))
+
+	candidates := make([]net.IP, 0, len(ips))
 	for _, ip := range orderPinnedCandidates(healthKey, ips) {
 		if !validUpstreamIP(ip, allowPrivate) {
 			continue
@@ -1170,33 +1201,69 @@ func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, all
 		if denied.Denies(domain, ip.String()) {
 			continue
 		}
-		// 预算用完就别再往下试了。绑定表里可能有七八个地址，
-		// 若全部处于「TCP 通、TLS 无响应」状态，逐个等超时会让客户端
-		// 一直转圈（浏览器表现为「响应时间过长」）。
-		if ctx.Err() != nil {
+		candidates = append(candidates, ip)
+	}
+	if len(candidates) == 0 {
+		return nil, errors.New("no bound address usable")
+	}
+
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
+
+	results := make(chan upstreamAttempt, len(candidates))
+	for index, ip := range candidates {
+		go func(index int, ip net.IP) {
+			if index > 0 {
+				timer := time.NewTimer(time.Duration(index) * pinnedStaggerDelay)
+				select {
+				case <-timer.C:
+				case <-raceCtx.Done():
+					timer.Stop()
+					results <- upstreamAttempt{ip: ip, err: raceCtx.Err()}
+					return
+				}
+			}
+			// 关键：不能只判断 TCP 是否连上。
+			// 本网络对 GitHub 的封锁会从「屏蔽 IP」升级成「阻断 TLS 握手」：
+			// TCP 三次握手照常完成，客户端发完 ClientHello 后上游一个字节都不回，
+			// 或者只回 ServerHello 就掐断后续 flight。probeUpstream 会读完
+			// 服务端握手 flight，每个地址的探测共用次级预算。
+			attemptCtx, cancelAttempt := context.WithTimeout(raceCtx, pinnedAttemptTimeout)
+			conn, err := probeUpstream(attemptCtx, ip, port, initial)
+			cancelAttempt()
+			results <- upstreamAttempt{conn: conn, ip: ip, err: err}
+		}(index, ip)
+	}
+
+	var lastErr error
+	pending := len(candidates)
+	for pending > 0 {
+		select {
+		case result := <-results:
+			pending--
+			if result.err == nil {
+				cancelRace()
+				go drainAttempts(results, pending)
+				return result.conn, nil
+			}
+			// 竞速被取消（别的地址已成功 / 总预算用完）导致的失败不算地址的错，
+			// 不能拉黑；只有地址自己探测失败才拉黑。
+			if raceCtx.Err() == nil {
+				if ctx.Err() == nil {
+					blacklist(healthKey, result.ip)
+				}
+				lastErr = fmt.Errorf("%s: %w", result.ip, result.err)
+			} else if lastErr == nil {
+				lastErr = result.err
+			}
+		case <-ctx.Done():
+			cancelRace()
 			if lastErr == nil {
 				lastErr = ctx.Err()
 			}
-			break
+			go drainAttempts(results, pending)
+			return nil, lastErr
 		}
-
-		// 关键：不能只判断 TCP 是否连上。
-		// 本网络对 GitHub 的封锁会从「屏蔽 IP」升级成「阻断 TLS 握手」：
-		// TCP 三次握手照常完成，客户端发完 ClientHello 后上游一个字节都不回。
-		// 只做 dial 会把这个地址判成「可用」，于是客户端的握手字节被转过去后
-		// 双方一起干等，用户看到的就是长时间转圈。
-		// 每个地址的 TCP 和 TLS 共用次级预算，给同域候选留出尝试时间。
-		attemptCtx, cancelAttempt := context.WithTimeout(ctx, pinnedAttemptTimeout)
-		conn, err := probeUpstream(attemptCtx, ip, port, initial)
-		cancelAttempt()
-		if err != nil {
-			if ctx.Err() == nil {
-				blacklist(healthKey, ip)
-			}
-			lastErr = fmt.Errorf("%s: %w", ip, err)
-			continue
-		}
-		return conn, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no bound address usable")
@@ -1298,14 +1365,19 @@ type upstreamAttempt struct {
 // 让浏览器看到 "Whoa there! You have sent an invalid request."。
 var errTLSAlert = errors.New("upstream returned TLS alert (node does not serve this hostname)")
 
-// probeUpstream dials one candidate and, for TLS, checks whether it returns
-// a complete handshake record before handing the connection to the client.
+// probeUpstream dials one candidate and, for TLS, reads the server's handshake
+// flight before handing the connection to the client.
 //
 // 只读 1 个字节就判定成功是不够的：GitHub 的任何边缘节点收到 ClientHello
 // 都会立刻回一个字节 —— 包括「我不服务这个域名」的 TLS alert（ContentType
 // 0x15）。实测这会让 api.github.com 的节点被当成 github.com 的可用节点，
 // 浏览器拿到 "Whoa there! You have sent an invalid request."。
 // 单独收到 Handshake(0x16) 的头也可能在内容到达前断线。
+//
+// 只读完 ServerHello 就放行同样不够：本网络的封锁会在 ServerHello 之后掐断
+// 后续 flight（证书 / Finished 一个字节都不给），中继日志显示「已转发」，
+// 浏览器却在等剩余握手数据，表现为反复超时。这里把后续记录也读进缓冲
+// （prefixedConn 会原样回放给客户端），读不全就判失败并拉黑该地址。
 func probeUpstream(ctx context.Context, ip net.IP, port int, initial []byte) (net.Conn, error) {
 	address := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
@@ -1316,11 +1388,11 @@ func probeUpstream(ctx context.Context, ip net.IP, port int, initial []byte) (ne
 	if len(initial) == 0 {
 		return conn, nil
 	}
-	deadline := time.Now().Add(upstreamFirstByteTimeout)
-	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
-		deadline = limit
+	firstDeadline := time.Now().Add(upstreamFirstByteTimeout)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(firstDeadline) {
+		firstDeadline = limit
 	}
-	_ = conn.SetDeadline(deadline)
+	_ = conn.SetDeadline(firstDeadline)
 	if _, err = conn.Write(initial); err != nil {
 		conn.Close()
 		return nil, err
@@ -1352,8 +1424,246 @@ func probeUpstream(ctx context.Context, ip net.IP, port int, initial []byte) (ne
 		conn.Close()
 		return nil, fmt.Errorf("incomplete upstream TLS handshake record: %w", err)
 	}
+	buffered := record
+
+	// 解析 ServerHello：判断是否 TLS 1.3、是否会话恢复、是否 HelloRetryRequest。
+	// 解析不了（不是 ServerHello）就退回最保守的「读满字节阈值」策略。
+	hello := record[tlsRecordHeaderLen:]
+	if isHelloRetryRequest(hello) {
+		// HRR 本身就是服务端的有效响应，客户端会据此重发 ClientHello。
+		_ = conn.SetDeadline(time.Time{})
+		return &prefixedConn{Conn: conn, pending: buffered}, nil
+	}
+	tls13, resumed := parseServerHello(hello)
+
+	flightDeadline := time.Now().Add(probeFlightTimeout)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(flightDeadline) {
+		flightDeadline = limit
+	}
+	meaningful := len(record)
+	seenCCS := false
+	gotAppData := false
+	sawEncryptedAfterCCS := false
+	var plaintextHandshake []byte
+
+	next := make([]byte, tlsRecordHeaderLen)
+	nextGot := 0
+	for {
+		if meaningful >= probeMinFlightBytes {
+			break
+		}
+		// 单次读等待取「静默间隔」与「flight 总窗口」的较小者。
+		// 静默间隔到了不代表失败：还没凑够字节且总窗口没到就继续等下一段。
+		quiet := time.Now().Add(probeQuietGap)
+		if flightDeadline.Before(quiet) {
+			quiet = flightDeadline
+		}
+		_ = conn.SetReadDeadline(quiet)
+		n, rerr := conn.Read(next[nextGot:])
+		nextGot += n
+		if rerr != nil {
+			if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+				if acceptIncompleteFlight(tls13, resumed, seenCCS, gotAppData, sawEncryptedAfterCCS, meaningful, true) {
+					break
+				}
+				if time.Now().Before(flightDeadline) {
+					continue
+				}
+				conn.Close()
+				return nil, fmt.Errorf("incomplete upstream TLS handshake (%d bytes)", meaningful)
+			}
+			conn.Close()
+			return nil, fmt.Errorf("upstream closed during TLS handshake (%d bytes): %w", meaningful, rerr)
+		}
+		if nextGot < tlsRecordHeaderLen {
+			continue
+		}
+		if next[0] == tlsContentTypeAlert {
+			conn.Close()
+			return nil, errTLSAlert
+		}
+		switch next[0] {
+		case tlsContentTypeHandshake, 0x14, 0x17: // handshake / change_cipher_spec / application_data
+		default:
+			conn.Close()
+			return nil, fmt.Errorf("unexpected TLS content type 0x%02x", next[0])
+		}
+		nextLen := int(binary.BigEndian.Uint16(next[3:5]))
+		if next[1] != 3 || nextLen > 16*1024+2048 {
+			conn.Close()
+			return nil, errors.New("invalid upstream TLS handshake record")
+		}
+		nextRecord := make([]byte, tlsRecordHeaderLen+nextLen)
+		copy(nextRecord, next)
+		nextGot = 0
+		if err = readFullBefore(conn, nextRecord[tlsRecordHeaderLen:], flightDeadline); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("incomplete upstream TLS handshake record: %w", err)
+		}
+		buffered = append(buffered, nextRecord...)
+		switch next[0] {
+		case 0x14: // ChangeCipherSpec
+			seenCCS = true
+		case 0x17: // TLS 1.3 加密 flight（或 TLS 1.2 加密 Finished）
+			if seenCCS {
+				gotAppData = true
+				if !tls13 {
+					sawEncryptedAfterCCS = true
+				}
+			}
+			meaningful += len(nextRecord)
+		case tlsContentTypeHandshake:
+			if seenCCS {
+				// CCS 之后的 0x16 是加密记录（TLS 1.2 Finished）
+				gotAppData = true
+				if !tls13 {
+					sawEncryptedAfterCCS = true
+				}
+			} else if !tls13 {
+				plaintextHandshake = append(plaintextHandshake, nextRecord[tlsRecordHeaderLen:]...)
+				if handshakeDone(plaintextHandshake) {
+					// TLS 1.2 明文 ServerHelloDone，服务端 flight 到此结束
+					_ = conn.SetDeadline(time.Time{})
+					return &prefixedConn{Conn: conn, pending: buffered}, nil
+				}
+			}
+			meaningful += len(nextRecord)
+		}
+		if acceptIncompleteFlight(tls13, resumed, seenCCS, gotAppData, sawEncryptedAfterCCS, meaningful, false) && meaningful < probeMinFlightBytes {
+			// 已收到完整 flight 的小会话（TLS 1.2 加密 Finished / TLS 1.3 会话恢复），无需再等静默。
+			break
+		}
+	}
+	if meaningful < probeMinFlightBytes && !acceptIncompleteFlight(tls13, resumed, seenCCS, gotAppData, sawEncryptedAfterCCS, meaningful, true) {
+		conn.Close()
+		return nil, fmt.Errorf("incomplete upstream TLS handshake (%d bytes)", meaningful)
+	}
 	_ = conn.SetDeadline(time.Time{})
-	return &prefixedConn{Conn: conn, pending: record}, nil
+	return &prefixedConn{Conn: conn, pending: buffered}, nil
+}
+
+// acceptIncompleteFlight 判断「还没凑够 probeMinFlightBytes 的 flight」是否可以放行。
+// 只对能确认服务端已经发完的情形返回 true：
+//   - TLS 1.2 会话恢复/简短握手：CCS 之后的加密 Finished 已完整收到；
+//   - TLS 1.3 会话恢复：ServerHello 带 pre_shared_key，CCS 后已收到加密记录且字节数够；
+//   - 静默后（quiet=true）的 TLS 1.3 普通握手：已收到至少一个加密记录且字节数
+//     达到 probeMinQuietBytes。
+func acceptIncompleteFlight(tls13, resumed, seenCCS, gotAppData, sawEncryptedAfterCCS bool, meaningful int, quiet bool) bool {
+	if !tls13 && sawEncryptedAfterCCS {
+		return true
+	}
+	if !seenCCS || !gotAppData {
+		return false
+	}
+	if resumed {
+		return meaningful >= probeMinResumeBytes
+	}
+	if tls13 && quiet {
+		return meaningful >= probeMinQuietBytes
+	}
+	return false
+}
+
+// handshakeDone 在 TLS 1.2 明文握手消息流里查找 ServerHelloDone（类型 14）。
+// 不完整的尾部消息留在缓冲里等下一个 record 拼接。
+func handshakeDone(buf []byte) bool {
+	for len(buf) >= 4 {
+		msgLen := int(buf[1])<<16 | int(buf[2])<<8 | int(buf[3])
+		if buf[0] == 14 {
+			return true
+		}
+		if len(buf) < 4+msgLen {
+			return false
+		}
+		buf = buf[4+msgLen:]
+	}
+	return false
+}
+
+// hrrRandom 是 TLS 1.3 HelloRetryRequest 在 ServerHello.random 里使用的固定值
+// （SHA-256("HelloRetryRequest")）。
+var hrrRandom = [32]byte{
+	0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+	0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+}
+
+func isHelloRetryRequest(body []byte) bool {
+	if len(body) < 4+2+32 || body[0] != 0x02 {
+		return false
+	}
+	return bytes.Equal(body[4+2:4+2+32], hrrRandom[:])
+}
+
+// parseServerHello 从 ServerHello 记录负载里解析出：
+//   - tls13：supported_versions 扩展选中 0x0304；
+//   - resumed：带 pre_shared_key 扩展（会话恢复，服务端 flight 很小）。
+func parseServerHello(body []byte) (tls13, resumed bool) {
+	if len(body) < 4 || body[0] != 0x02 {
+		return false, false
+	}
+	msgLen := int(body[1])<<16 | int(body[2])<<8 | int(body[3])
+	if msgLen > len(body)-4 {
+		msgLen = len(body) - 4
+	}
+	b := body[4 : 4+msgLen]
+	if len(b) < 2+32+1 {
+		return false, false
+	}
+	off := 2 + 32
+	sidLen := int(b[off])
+	off += 1 + sidLen
+	if len(b) < off+3 {
+		return false, false
+	}
+	off += 3 // cipher_suite(2) + compression(1)
+	if len(b) < off+2 {
+		return false, false
+	}
+	extLen := int(binary.BigEndian.Uint16(b[off : off+2]))
+	off += 2
+	end := off + extLen
+	if end > len(b) {
+		end = len(b)
+	}
+	for off+4 <= end {
+		extType := binary.BigEndian.Uint16(b[off : off+2])
+		l := int(binary.BigEndian.Uint16(b[off+2 : off+4]))
+		off += 4
+		if off+l > end {
+			break
+		}
+		switch extType {
+		case 0x002b: // supported_versions
+			if l >= 2 && binary.BigEndian.Uint16(b[off:off+2]) == 0x0304 {
+				tls13 = true
+			}
+		case 0x0029: // pre_shared_key
+			resumed = true
+		}
+		off += l
+	}
+	return tls13, resumed
+}
+
+// readFullBefore 读满 buf。中途遇到读超时会继续重试，直到 deadline 过期；
+// 用于握手 flight 的记录体：慢链路上一条记录可能分多次才到齐。
+func readFullBefore(conn net.Conn, buf []byte, deadline time.Time) error {
+	got := 0
+	for got < len(buf) {
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("no data within flight window (%d/%d bytes)", got, len(buf))
+		}
+		_ = conn.SetReadDeadline(deadline)
+		n, err := conn.Read(buf[got:])
+		got += n
+		if err != nil && got < len(buf) {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func drainAttempts(results <-chan upstreamAttempt, remaining int) {

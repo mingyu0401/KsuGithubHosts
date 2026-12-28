@@ -391,7 +391,7 @@ func TestProbeUpstreamRejectsTLSAlert(t *testing.T) {
 	}
 }
 
-// TestProbeUpstreamAcceptsHandshake 验证正常的 ServerHello 仍然被接受，
+// TestProbeUpstreamAcceptsHandshake 验证完整的服务端握手 flight 会被接受，
 // 且探测时读掉的字节会原样回放给客户端。
 func TestProbeUpstreamAcceptsHandshake(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -400,7 +400,7 @@ func TestProbeUpstreamAcceptsHandshake(t *testing.T) {
 	}
 	defer ln.Close()
 
-	header := []byte{0x16, 0x03, 0x03, 0x00, 0x07}
+	flight := append(fakeServerFlight(), tlsRecord(0x17, []byte("payload"))...)
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -409,8 +409,7 @@ func TestProbeUpstreamAcceptsHandshake(t *testing.T) {
 		defer conn.Close()
 		buf := make([]byte, 4096)
 		_, _ = conn.Read(buf)
-		_, _ = conn.Write(header)
-		_, _ = conn.Write([]byte("payload"))
+		_, _ = conn.Write(flight)
 	}()
 
 	addr := ln.Addr().(*net.TCPAddr)
@@ -420,14 +419,156 @@ func TestProbeUpstreamAcceptsHandshake(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// 探测读掉的完整记录必须回放。
-	want := append(header, []byte("payload")...)
-	got := make([]byte, len(want))
+	// 探测读掉的完整记录必须回放（包括 flight 之后仍在 socket 里的数据）。
+	got := make([]byte, len(flight))
 	if _, err := io.ReadFull(conn, got); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("probe consumed bytes were not replayed: got %x want %x", got, want)
+	if !bytes.Equal(got, flight) {
+		t.Fatalf("probe consumed bytes were not replayed: got %x want %x", got, flight)
+	}
+}
+
+// TestProbeUpstreamRejectsStalledFlight 验证核心修复：只回 ServerHello
+// 就掐断后续 flight 的节点必须判失败（这正是「日志显示已转发、浏览器却转圈」的根因）。
+func TestProbeUpstreamRejectsStalledFlight(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		_, _ = conn.Read(buf)
+		// 只写 ServerHello 记录，后面的握手 flight 永远不来
+		hello := fakeTLS13ServerHello(false)
+		_, _ = conn.Write(hello)
+		time.Sleep(3 * time.Second)
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	start := time.Now()
+	conn, err := probeUpstream(context.Background(), addr.IP, addr.Port, []byte("hello"))
+	if err == nil {
+		conn.Close()
+		t.Fatal("expected a ServerHello-only upstream to be rejected")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("probe took too long to reject a stalled flight: %s", time.Since(start))
+	}
+}
+
+// TestProbeUpstreamRejectsPartialEncryptedFlight 验证 TLS 1.3 握手只收到
+// 第一个加密记录（~570 字节）就被掐断时仍判失败，不会被当成完整 flight。
+func TestProbeUpstreamRejectsPartialEncryptedFlight(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write(fakeTLS13ServerHello(false))
+		_, _ = conn.Write(tlsRecord(0x14, []byte{0x01}))
+		_, _ = conn.Write(tlsRecord(0x17, make([]byte, 570)))
+		time.Sleep(3 * time.Second)
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	conn, err := probeUpstream(context.Background(), addr.IP, addr.Port, []byte("hello"))
+	if err == nil {
+		conn.Close()
+		t.Fatal("expected a partial TLS 1.3 flight to be rejected")
+	}
+}
+
+// TestProbeUpstreamAcceptsFullTLS13Flight 验证完整 TLS 1.3 flight
+// （ServerHello + CCS + 足够大的加密记录）被接受并原样回放。
+func TestProbeUpstreamAcceptsFullTLS13Flight(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	flight := append(fakeTLS13ServerHello(false), tlsRecord(0x14, []byte{0x01})...)
+	flight = append(flight, tlsRecord(0x17, make([]byte, probeMinFlightBytes))...)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write(flight)
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	conn, err := probeUpstream(context.Background(), addr.IP, addr.Port, []byte("hello"))
+	if err != nil {
+		t.Fatalf("expected full TLS 1.3 flight to be accepted, got %v", err)
+	}
+	defer conn.Close()
+	got := make([]byte, len(flight))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, flight) {
+		t.Fatal("TLS 1.3 flight bytes were not replayed intact")
+	}
+}
+
+// TestProbeUpstreamAcceptsResumedTLS13Flight 验证会话恢复的小 flight
+// （ServerHello 带 pre_shared_key + CCS + 少量加密记录）被接受。
+func TestProbeUpstreamAcceptsResumedTLS13Flight(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	flight := append(fakeTLS13ServerHello(true), tlsRecord(0x14, []byte{0x01})...)
+	flight = append(flight, tlsRecord(0x17, make([]byte, 120))...)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write(flight)
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	conn, err := probeUpstream(context.Background(), addr.IP, addr.Port, []byte("hello"))
+	if err != nil {
+		t.Fatalf("expected resumed TLS 1.3 flight to be accepted, got %v", err)
+	}
+	defer conn.Close()
+}
+
+// TestParseServerHello 验证 ServerHello 解析：TLS 1.3 识别、会话恢复识别。
+func TestParseServerHello(t *testing.T) {
+	bodyOf := func(rec []byte) []byte { return rec[tlsRecordHeaderLen:] }
+	if tls13, resumed := parseServerHello(bodyOf(fakeTLS13ServerHello(false))); !tls13 || resumed {
+		t.Fatalf("expected tls13=true resumed=false, got %v %v", tls13, resumed)
+	}
+	if tls13, resumed := parseServerHello(bodyOf(fakeTLS13ServerHello(true))); !tls13 || !resumed {
+		t.Fatalf("expected tls13=true resumed=true, got %v %v", tls13, resumed)
+	}
+	if tls13, resumed := parseServerHello(bodyOf(tlsRecord(0x16, fakeServerFlight()[tlsRecordHeaderLen:]))); tls13 || resumed {
+		t.Fatalf("expected TLS 1.2 hello to parse as tls13=false, got %v %v", tls13, resumed)
 	}
 }
 
@@ -664,7 +805,7 @@ func TestSeedFallbackWhenResolveFails(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x02})
+				_, _ = c.Write(fakeServerFlight())
 				time.Sleep(200 * time.Millisecond)
 			}(conn)
 		}
@@ -725,6 +866,42 @@ func buildTestClientHello(t *testing.T, serverName string) []byte {
 	return record
 }
 
+// tlsRecord 包装一条 TLS record（5 字节头 + payload）。
+func tlsRecord(contentType byte, payload []byte) []byte {
+	rec := []byte{contentType, 0x03, 0x03, byte(len(payload) >> 8), byte(len(payload))}
+	return append(rec, payload...)
+}
+
+// fakeServerFlight 构造 TLS 1.2 风格的完整服务端 flight：
+// ServerHello（无扩展，tls13=false）+ ServerHelloDone。
+// probeUpstream 读到 ServerHelloDone 即认定握手完整并放行。
+func fakeServerFlight() []byte {
+	body := []byte{0x03, 0x03}
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0x00)                         // session_id len
+	body = append(body, 0x13, 0x01, 0x00, 0x00, 0x00) // cipher + compression + ext len
+	hello := append([]byte{0x02, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
+	done := []byte{14, 0x00, 0x00, 0x00}
+	return append(tlsRecord(0x16, hello), tlsRecord(0x16, done)...)
+}
+
+// fakeTLS13ServerHello 构造带 supported_versions=0x0304 扩展的 TLS 1.3 ServerHello；
+// psk=true 时附带 pre_shared_key 扩展（会话恢复）。
+func fakeTLS13ServerHello(psk bool) []byte {
+	body := []byte{0x03, 0x03}
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0x00)             // session_id len
+	body = append(body, 0x13, 0x01, 0x00) // cipher + compression
+	exts := []byte{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04} // supported_versions
+	if psk {
+		exts = append(exts, 0x00, 0x29, 0x00, 0x02, 0x00, 0x00) // pre_shared_key
+	}
+	body = append(body, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, exts...)
+	hello := append([]byte{0x02, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
+	return tlsRecord(0x16, hello)
+}
+
 // TestInvalidateCache 验证 DNS 缓存能被主动作废。
 func TestInvalidateCache(t *testing.T) {
 	r := NewResolver()
@@ -765,7 +942,7 @@ func TestRelayRetriesAfterCandidatesFail(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x02})
+				_, _ = c.Write(fakeServerFlight())
 				time.Sleep(200 * time.Millisecond)
 			}(conn)
 		}
@@ -902,7 +1079,7 @@ func TestDialPinnedUsesBoundAddressInOrder(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x02}, []byte("ok")...))
+				_, _ = c.Write(fakeServerFlight())
 			}(conn)
 		}
 	}()
@@ -946,7 +1123,7 @@ func TestDialPinnedSkipsDenied(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x02}, []byte("ok")...))
+				_, _ = c.Write(fakeServerFlight())
 			}(conn)
 		}
 	}()
@@ -1013,7 +1190,8 @@ func TestRelayNonOptimalSkipsResolution(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write(append([]byte{0x16, 0x03, 0x03, 0x00, 0x19}, []byte("served-by-pinned-upstream")...))
+				_, _ = c.Write(fakeServerFlight())
+				_, _ = c.Write(tlsRecord(0x17, []byte("served-by-pinned-upstream")))
 			}(conn)
 		}
 	}()
@@ -1205,7 +1383,7 @@ func TestDialUpstreamSkipsDeniedIP(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x02})
+				_, _ = c.Write(fakeServerFlight())
 				time.Sleep(200 * time.Millisecond)
 			}(conn)
 		}
@@ -1241,7 +1419,7 @@ func TestDialUpstreamUsesNonDeniedCandidate(t *testing.T) {
 				defer c.Close()
 				buf := make([]byte, 4096)
 				_, _ = c.Read(buf)
-				_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x01, 0x02})
+				_, _ = c.Write(fakeServerFlight())
 				time.Sleep(200 * time.Millisecond)
 			}(conn)
 		}

@@ -219,11 +219,12 @@ A/B 实测（同内容、同挂载点，只换源）：
 
 ## 8. 当前状态与产物
 
-- **版本**：`v3.0.9` / `versionCode=309`
-- **包**：`C:\Users\Elaina\Downloads\KsuGithubHosts-v3.0.9.zip`（45 文件 / 2.42 MB，由 `make_zip.py` 生成）
+- **版本**：`v3.0.10` / `versionCode=310`
+- **包**：`C:\Users\Elaina\Downloads\KsuGithubHosts-v3.0.10.zip`（45 文件 / 2.43 MB，由 `make_zip.py` 生成）
 - **仓库**：`KsuGithubHosts` 最新提交见 `git log -1`，**未推送**（提交后不主动 push 是硬规则，等用户明说）
-- **设备**：HES-W00 / PLK110 双机，KernelSU（MapleSU 5.2.0 / KSU v3.3.1），装了去广告模块 `GGAT_10007` → 走叠加模式；HES-W00 已实装 v3.0.8，v3.0.9 尚未上机验证
-- **已验证**：hosts 与 vhost 逐条一致、中继 30 个监听、`curl github.com` 连续 4/4 = 200、Edge 加载时到 Fastly 的连接 `uid` 全为 0（中继）且浏览器零直连
+- **设备**：HES-W00 / PLK110 双机，KernelSU（MapleSU 5.2.0 / KSU v3.3.1），装了去广告模块 `GGAT_10007` → 走叠加模式；HES-W00 已实装 v3.0.10
+- **v3.0.10 改动**：中继非优选探测改为读完整个上游 TLS 握手 flight（拒绝 ServerHello 后被掐断的半截握手，拉黑时长 3 分钟→45 秒，首包超时 1.5→2.5 秒，多候选错峰并发竞速）；健康面板探测增加 PID/cmdline 存活校验与残留 state/临时文件清理。
+- **已验证**：hosts 与 vhost 逐条一致、中继 30 个监听、`curl github.com` 连续 4/4 = 200、Edge 加载时到 Fastly 的连接 `uid` 全为 0（中继）且浏览器零直连；v3.0.10 真机 `curl github.com` 12/12 = 200、api.github.com 3/3、codeload.github.com 3/3，relay.log 可见半截握手被拒并自动切换候选
 
 ---
 

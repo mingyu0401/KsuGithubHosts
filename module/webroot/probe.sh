@@ -14,14 +14,28 @@ done
 . "$MODDIR/lib/common.sh"
 
 # 已有一轮在跑就不重复拉起（health_probe.sh 自身也有单实例保护，双保险）
+if health_probe_running; then
+  echo "探测进行中"
+  exit 0
+fi
+
+# 走到这里说明没有活着的探测：残留的 state 文件/临时文件先清掉；
+# 若旧进程其实还在但已超过 10 分钟（卡死），直接结束它再重开一轮。
 if [ -f "$HEALTH_PROBE_STATE" ]; then
   _pb_pid=""
   { read -r _pb_pid < "$HEALTH_PROBE_STATE"; } 2>/dev/null
   case "$_pb_pid" in
     ''|*[!0-9]*) : ;;
-    *) [ -d "/proc/$_pb_pid" ] && { echo "探测进行中"; exit 0; } ;;
+    *)
+      if [ -d "/proc/$_pb_pid" ]; then
+        case "$(tr '\0' ' ' < "/proc/$_pb_pid/cmdline" 2>/dev/null)" in
+          *health_probe.sh*) kill -9 "$_pb_pid" 2>/dev/null ;;
+        esac
+      fi
+      ;;
   esac
 fi
+health_probe_clean_stale
 
 if command -v setsid >/dev/null 2>&1; then
   setsid sh "$GH_DIR/lib/health_probe.sh" >/dev/null 2>&1 </dev/null &

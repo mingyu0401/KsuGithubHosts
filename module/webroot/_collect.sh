@@ -476,15 +476,9 @@ collect_health() {
   fi
 
   # 探测是否在跑 / 缓存年龄（秒）。老于 300 秒视为过期，前端会重新触发。
+  # 进程判定见 common.sh 的 health_probe_running（核对 cmdline，防 PID 复用残留）。
   _h_probe_running=0
-  if [ -f "$HEALTH_PROBE_STATE" ]; then
-    _h_ppid=""
-    { read -r _h_ppid < "$HEALTH_PROBE_STATE"; } 2>/dev/null
-    case "$_h_ppid" in
-      ''|*[!0-9]*) : ;;
-      *) [ -d "/proc/$_h_ppid" ] && _h_probe_running=1 ;;
-    esac
-  fi
+  health_probe_running 2>/dev/null && _h_probe_running=1
   _h_age=-1
   if [ -f "$HEALTH_PROBE" ]; then
     _h_mt="$(stat -c '%Y' "$HEALTH_PROBE" 2>/dev/null | tr -d ' ')"
