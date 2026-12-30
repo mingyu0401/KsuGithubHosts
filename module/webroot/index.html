@@ -201,6 +201,32 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
 .bind .dm { flex: 1 1 45%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .bind .ipa { flex: 1 1 40%; min-width: 0; text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bind .ms { flex: none; width: 52px; text-align: right; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+/* Core endpoint connectivity: small, live results on the status page. */
+.conn-header { display:flex; align-items:center; gap:7px; }
+.conn-header svg { width:17px; height:17px; color:var(--accent); flex:none; }
+.conn-row { display:grid; grid-template-columns: 8px minmax(0,1fr) auto; gap:9px; align-items:center; padding:9px 0; }
+.conn-row + .conn-row { border-top:1px solid var(--border); }
+.conn-dot { width:8px; height:8px; border-radius:50%; background:var(--text-3); }
+.conn-row.ok .conn-dot { background:var(--ok); }
+.conn-row.warn .conn-dot { background:var(--warn); }
+.conn-row.err .conn-dot { background:var(--err); }
+.conn-name { font-size:13px; font-weight:500; }
+.conn-domain { font-size:11px; color:var(--text-3); overflow-wrap:anywhere; }
+.conn-result { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.conn-code { font-size:12px; color:var(--text-2); }
+.conn-row.ok .conn-code { color:var(--ok); }
+.conn-row.warn .conn-code { color:var(--warn); }
+.conn-row.err .conn-code { color:var(--err); }
+.conn-latency { font-size:11px; color:var(--text-3); }
+.conn-footer { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:10px; }
+.conn-footer .note { margin:0; }
+.conn-footer .btn { flex:none; min-width:0; padding:6px 10px; font-size:12px; }
+.conn-progress { display:flex; height:5px; border-radius:4px; overflow:hidden; background:var(--surface-2); margin-top:12px; }
+.conn-progress span { height:100%; transition:width .2s ease; }
+.conn-progress .ok { background:var(--ok); }
+.conn-progress .warn { background:var(--warn); }
+.conn-progress .err { background:var(--err); }
 </style>
 </head>
 <body>
@@ -223,6 +249,21 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
 
 <!-- ============ 状态 ============ -->
 <div class="panel on" id="p-status">
+
+  <div class="card" id="conn-card">
+    <div class="card-h">
+      <span class="conn-header"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-3 3-3 15 0 18 3-3 3-15 0-18Z"/></svg>实时连通性测试</span>
+      <span class="badge info" id="conn-badge"><span class="dot"></span><span id="conn-summary">等待测试</span></span>
+    </div>
+    <div id="conn-list"></div>
+    <div class="conn-progress" aria-hidden="true"><span id="conn-ok" class="ok"></span><span id="conn-warn" class="warn"></span><span id="conn-err" class="err"></span></div>
+    <div class="conn-footer">
+      <span class="note" id="conn-note" role="status">WebUI 打开时自动测试</span>
+      <button class="btn" id="conn-refresh">立即测试</button>
+    </div>
+    <div class="note">通过系统 hosts 发起 HTTPS HEAD 请求，禁用代理、不跟随重定向。401 / 404 / 405 说明端点可达，403 / 429 / 5xx 表示服务异常。</div>
+  </div>
+
 
   <div class="card">
     <div class="card-h">
@@ -717,7 +758,7 @@ function hexToIp(h) {
 function startHealthPoll() {
   if (hpTimer) return;
   hpTimer = setInterval(() => {
-    if (typeof document !== "undefined" && document.hidden) return;
+    if (document.hidden || !$("hp-auto").checked) return;
     loadHealth();
   }, 3000);
 }
@@ -787,7 +828,8 @@ function renderHealth(h) {
   }
 
   /* 缓存缺失/过期且没有探测在跑时自动拉起（5 分钟内最多自动触发一次） */
-  if ((Number(p.age) < 0 || Number(p.age) > 300) && !running &&
+  if (!document.hidden && $("p-health").classList.contains("on") && $("hp-auto").checked &&
+      (Number(p.age) < 0 || Number(p.age) > 300) && !running &&
       Date.now() - hpLastTrigger > 320000) {
     hpLastTrigger = Date.now();
     triggerProbe(false);
@@ -1112,6 +1154,160 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+
+/* ---------- 实时连通性：只由可见 WebUI 发起短轮次 ---------- */
+const connectivityEndpoints = [
+  ["github", "GitHub 首页", "github.com"],
+  ["api", "GitHub API", "api.github.com"],
+  ["raw", "Raw 文件", "raw.githubusercontent.com"],
+  ["codeload", "源码归档", "codeload.github.com"],
+  ["avatars", "头像资源", "avatars.githubusercontent.com"],
+  ["release", "Release 下载", "release-assets.githubusercontent.com"]
+];
+let connRound = null;
+let connTimer = null;
+let connResults = new Map();
+let connVisible = !document.hidden;
+let connSequence = 0;
+
+function connCommand(action, id) {
+  return sh(WEB + "/connectivity.sh " + action + " " + shq(id));
+}
+
+function connResult(row) {
+  const code = Number(row[1]);
+  const ip = String(row[4] || "");
+  const firstByte = Number(row[2]);
+  const elapsed = Number(row[3]);
+  const ok = (code >= 200 && code < 400) || [401, 404, 405].includes(code);
+  const state = ok ? "ok" : code >= 100 ? "warn" : "err";
+  return {
+    state, code: code >= 100 ? "HTTP " + code : "连接失败",
+    latency: Number.isFinite(firstByte) && firstByte > 0 && code >= 100 ?
+      Math.round(firstByte * 1000) + " ms" :
+      Number.isFinite(elapsed) && elapsed > 0 ? Math.round(elapsed * 1000) + " ms" : "—",
+    route: ip ? (ip.startsWith("127.") ? "中继 " : "直连 ") + ip : ""
+  };
+}
+
+function renderConnectivity(running, note) {
+  let ok = 0, warn = 0, err = 0;
+  $("conn-list").innerHTML = connectivityEndpoints.map(([key, name, domain]) => {
+    const result = connResults.get(key);
+    if (result) {
+      if (result.state === "ok") ok++;
+      else if (result.state === "warn") warn++;
+      else err++;
+    }
+    return '<div class="conn-row ' + (result ? result.state : "") + '">' +
+      '<span class="conn-dot"></span><div><div class="conn-name">' + escapeHtml(name) +
+      '</div><div class="conn-domain">' + escapeHtml(domain + (result && result.route ? " · " + result.route : "")) +
+      '</div></div><div class="conn-result"><div class="conn-code">' +
+      escapeHtml(result ? result.code : (running ? "测试中…" : "待测试")) +
+      '</div><div class="conn-latency">' + escapeHtml(result ? result.latency : "—") + '</div></div></div>';
+  }).join("");
+  const total = connectivityEndpoints.length;
+  const count = ok + warn + err;
+  setBadge("conn-badge", "conn-summary",
+    running ? "info" : ok === total ? "ok" : count ? (ok || warn ? "warn" : "err") : "info",
+    running ? count + "/" + total + " 已测试" : count ? ok + "/" + total + " 通过" : "待测试");
+  for (const [id, n] of [["conn-ok", ok], ["conn-warn", warn], ["conn-err", err]]) {
+    $(id).style.width = (n * 100 / total) + "%";
+  }
+  setText("conn-note", note);
+  $("conn-refresh").disabled = running || !connVisible;
+}
+
+function queueConnectivity(callback, delay) {
+  clearTimeout(connTimer);
+  if (connVisible && !document.hidden) connTimer = setTimeout(callback, delay);
+}
+
+async function pollConnectivity(id) {
+  if (connRound !== id || !connVisible || document.hidden) return;
+  try {
+    const response = await connCommand("read", id);
+    if (connRound !== id || !connVisible || document.hidden) return;
+    if (Number(response.errno) !== 0) throw new Error(response.stderr || "读取失败");
+    const lines = response.stdout.trim().split(/\r?\n/);
+    const status = lines.shift();
+    if (status !== "running" && status !== "done") throw new Error("测试已结束或失效");
+    for (const line of lines) {
+      const row = line.split("|");
+      if (row.length === 5 && connectivityEndpoints.some(e => e[0] === row[0])) {
+        connResults.set(row[0], connResult(row));
+      }
+    }
+    if (status === "running") {
+      renderConnectivity(true, "并行 HTTPS 探测中");
+      queueConnectivity(() => pollConnectivity(id), 1000);
+      return;
+    }
+    for (const [key] of connectivityEndpoints) {
+      if (!connResults.has(key)) connResults.set(key, { state:"err", code:"无响应", latency:"—", route:"" });
+    }
+    connRound = null;
+    const time = new Date().toLocaleTimeString("zh-CN", { hour12:false });
+    renderConnectivity(false, "最近 " + time + " · 15 秒后再测");
+    queueConnectivity(startConnectivity, 15000);
+  } catch (error) {
+    if (connRound !== id) return;
+    connRound = null;
+    connCommand("stop", id).catch(() => {});
+    renderConnectivity(false, "测试失败：" + String(error.message || error));
+    queueConnectivity(startConnectivity, 15000);
+  }
+}
+
+async function startConnectivity() {
+  if (!connVisible || document.hidden || connRound) return;
+  clearTimeout(connTimer);
+  const id = Date.now() + "-" + (++connSequence) + "-" + Math.random().toString(36).slice(2, 10);
+  connRound = id;
+  connResults = new Map();
+  renderConnectivity(true, "正在启动并行测试…");
+  try {
+    const response = await connCommand("start", id);
+    if (connRound !== id || !connVisible || document.hidden) {
+      connCommand("stop", id).catch(() => {});
+      return;
+    }
+    if (Number(response.errno) !== 0 || !response.stdout.includes("started")) {
+      throw new Error(response.stderr || "无法启动测试");
+    }
+    queueConnectivity(() => pollConnectivity(id), 1000);
+  } catch (error) {
+    if (connRound !== id) return;
+    connRound = null;
+    renderConnectivity(false, "测试失败：" + String(error.message || error));
+    queueConnectivity(startConnectivity, 15000);
+  }
+}
+
+function pauseConnectivity() {
+  connVisible = false;
+  clearTimeout(connTimer);
+  const id = connRound;
+  connRound = null;
+  if (id) connCommand("stop", id).catch(() => {});
+  renderConnectivity(false, "WebUI 不可见，已暂停");
+}
+
+function resumeConnectivity() {
+  if (document.hidden || connVisible) return;
+  connVisible = true;
+  startConnectivity();
+}
+
+$("conn-refresh").addEventListener("click", startConnectivity);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) pauseConnectivity();
+  else resumeConnectivity();
+});
+window.addEventListener("pagehide", pauseConnectivity);
+window.addEventListener("pageshow", resumeConnectivity);
+renderConnectivity(false, "WebUI 打开时自动测试");
+
 /* ---------- 事件绑定 ---------- */
 document.querySelectorAll(".tab").forEach(t => {
   t.addEventListener("click", () => {
@@ -1142,7 +1338,7 @@ $("btn-add").addEventListener("click", addSource);
 $("btn-probe").addEventListener("click", () => triggerProbe(true));
 $("add-url").addEventListener("keydown", e => { if (e.key === "Enter") addSource(); });
 
-loadSnapshot();
+loadSnapshot().finally(() => { if (connVisible && !document.hidden) startConnectivity(); });
 </script>
 </body>
 </html>

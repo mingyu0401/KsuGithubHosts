@@ -170,6 +170,7 @@ sh /data/adb/modules/github_hosts_boost/apply_now.sh
 
 在 KernelSU / APatch 管理器的模块列表中点本模块的「打开」即可看到：
 
+- **实时连通性**：WebUI 可见时并行检测 GitHub 的六个核心 HTTPS 端点，显示 HTTP 状态、耗时及实际连接 IP。每轮结束后间隔 15 秒，页面隐藏或关闭时暂停。
 - **状态**：hosts 挂载是否生效、生效规则数、健康检查（文件完整性、外来挂载、
   SELinux 上下文、中继状态、对方规则是否保留）、共存信息、中继与绑定表信息
 - **hosts 优选模式（实验性）**：开关 + 上次优选时间 / 候选与绑定条数
