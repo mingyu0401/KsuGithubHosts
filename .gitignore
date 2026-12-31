@@ -14,6 +14,7 @@ relay_src/*.test
 
 # 本地专用（调试探针、参考资料、旧笔记），不纳入版本控制
 .probe/
+/HANDOFF_CLAUDE_DESKTOP.md
 ref/
 .workbuddy/
 .claude/

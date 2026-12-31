@@ -1,5 +1,7 @@
 # GitHub Hosts 加速（KernelSU / Magisk 模块）
 
+[项目源码](https://github.com/mingyu0401/KsuGithubHosts) · 原创代码采用 GNU AGPL v3.0（AGPL-3.0-only），协议全文见模块包内的 LICENSE。第三方 Hosts 规则遵循各来源的许可条款。
+
 通过 `mount --bind` 覆盖 `/system/etc/hosts` + 本地中继，实现 GitHub 访问加速。
 每 2 小时从源注册表拉取最新规则；可在 WebUI 自行添加源。
 

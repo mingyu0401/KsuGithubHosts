@@ -1,7 +1,9 @@
 import os, re, zipfile
 
-SRC = r'C:\ClaudePLAY\KsuGithubHosts\module'
-OUT_DIR = r'C:\Users\Elaina\Downloads'
+ROOT = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(ROOT, 'module')
+OUT_DIR = os.path.expanduser('~/Downloads')
+os.makedirs(OUT_DIR, exist_ok=True)
 
 # 包名带上版本号：KsuGithubHosts-v3.0.9.zip
 # 版本从 module.prop 读取，避免手写和实际版本脱节。
@@ -27,7 +29,7 @@ SKIP_FILES = {
     'hosts/relay_candidates.txt',
 }
 
-entries = []
+entries = [(os.path.join(ROOT, 'LICENSE'), 'LICENSE')]
 for root, dirs, files in os.walk(SRC):
     dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
     for f in sorted(files):

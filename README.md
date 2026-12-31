@@ -61,6 +61,10 @@ python make_zip.py
 
 Windows 打包脚本会读取模块版本号，将 ZIP 输出到 Downloads。更多配置和操作说明见 [模块文档](module/README.md)。
 
+## 许可证
+
+本项目的原创代码采用 [GNU AGPL v3.0](LICENSE)（AGPL-3.0-only）。内置的第三方 Hosts 规则遵循各来源的许可条款。
+
 ---
 
 作者：酷安 @明雨MY
