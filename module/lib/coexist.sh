@@ -185,6 +185,47 @@ clear_foreign_bind_on_merged() {
   return 0
 }
 
+# ---- HTTPDNS 保护：过滤基底里指向回环/0.0.0.0 的保护域名屏蔽规则 ----
+# 背景：去广告模块把 httpdns.bilivideo.com 指到 0.0.0.0 后，Linux 下连接
+# 0.0.0.0:443/80 会被内核转到本机回环，落到本模块监听的本地中继上。
+# 只在本模块生成的合并产物里剔除这些保护域名的屏蔽记录（一行多域名时只摘出
+# 保护域名，其余广告规则原样保留），绝不修改对方模块的任何文件。
+httpdns_protect_domains() {
+  [ "$(conf_get HTTPDNS_PROTECT 1)" = "1" ] || return 0
+  conf_get HTTPDNS_PROTECT_DOMAINS "httpdns.bilivideo.com"
+}
+
+filter_protected_block_rules() {
+  _fpr_domains="$(httpdns_protect_domains | tr '\n' ' ')"
+  _fpr_domains="${_fpr_domains# }"
+  _fpr_domains="${_fpr_domains% }"
+  if [ -z "$_fpr_domains" ]; then
+    cat
+    return 0
+  fi
+  awk -v list="$_fpr_domains" '
+    BEGIN {
+      n = split(list, a, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        d = tolower(a[i]); sub(/\.$/, "", d)
+        if (d != "") prot[d] = 1
+      }
+    }
+    /^[[:space:]]*(#|$)/ { print; next }
+    {
+      ip = $1
+      if (ip != "0.0.0.0" && ip != "::" && ip != "::1" && ip !~ /^127\./) { print; next }
+      out = ip
+      for (i = 2; i <= NF; i++) {
+        d = tolower($i); sub(/\.$/, "", d)
+        if (d in prot) continue
+        out = out " " $i
+      }
+      if (out != ip) print out
+    }
+  '
+}
+
 # ---- 生成叠加模式的合并文件 ----
 # 用法：build_merged_overlay <对方源文件>
 build_merged_overlay() {
@@ -207,6 +248,9 @@ build_merged_overlay() {
   # 清理失败必须中止 —— 否则写入会落到对方的规则文件里。
   clear_foreign_bind_on_merged "$_out" || { rm -f "$_tmp" 2>/dev/null; return 1; }
 
+  _fbase="$STATE_DIR/.base_filtered.$$"
+  filter_protected_block_rules < "$_src" > "$_fbase" 2>/dev/null
+
   {
     echo "# ================================================"
     echo "#  由模块 $MODID 生成（叠加模式），请勿直接编辑"
@@ -215,8 +259,8 @@ build_merged_overlay() {
     echo "#  生成时间：$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
     echo "# ================================================"
     echo ""
-    echo "# ---- 基底（其他模块规则，原样保留）----"
-    cat "$_src"
+    echo "# ---- 基底（其他模块规则，已放行 HTTPDNS 保护域名）----"
+    cat "$_fbase"
     echo ""
     echo "# ---- 本模块追加的规则（置于基底之后）----"
   } > "$_tmp" 2>/dev/null
@@ -266,9 +310,9 @@ build_merged_overlay() {
   else
     : > "$_names"
   fi
-  _base_n="$(grep -cvE '^[[:space:]]*(#|$)' "$_src" 2>/dev/null)"
-  _kept_n="$(grep -vE '^[[:space:]]*(#|$)' "$_tmp" 2>/dev/null | awk 'NR==FNR { d[$1]=1; next } { if ($2 in d) next; print }' "$_names" - 2>/dev/null | wc -l | tr -d ' ')"
-  rm -f "$_names" 2>/dev/null
+  _base_n="$(awk 'NR==FNR { d[$1]=1; next } !/^[[:space:]]*(#|$)/ { if ($2 in d) next; c++ } END { print c+0 }' "$_names" "$_fbase" 2>/dev/null)"
+  _kept_n="$(awk 'NR==FNR { d[$1]=1; next } !/^[[:space:]]*(#|$)/ { if ($2 in d) next; c++ } END { print c+0 }' "$_names" "$_tmp" 2>/dev/null)"
+  rm -f "$_names" "$_fbase" 2>/dev/null
   [ -z "$_base_n" ] && _base_n=0
   [ -z "$_kept_n" ] && _kept_n=0
 

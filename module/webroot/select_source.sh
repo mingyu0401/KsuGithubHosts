@@ -48,10 +48,17 @@ fi
 if [ "$_opt" = "1" ]; then
   conf_set SELECTED_SOURCES "$_ids" || { echo "写入 SELECTED_SOURCES 失败"; exit 1; }
   conf_set ACTIVE_SOURCE "$(echo "$_ids" | awk '{print $1}')"
+  # 优选模式里只选了一个源时，它也算「上次选择的节点」，
+  # 退出优选时回退到它；多选时不改 LAST_SINGLE_SOURCE，保留进入优选前选的那个。
+  if [ "$_cnt" = "1" ]; then
+    conf_set LAST_SINGLE_SOURCE "$_ids"
+  fi
 else
   conf_set ACTIVE_SOURCE "$_ids" || { echo "写入 ACTIVE_SOURCE 失败"; exit 1; }
   # 关键：默认模式下 SELECTED_SOURCES 必须同步收敛成同一个值
   conf_set SELECTED_SOURCES "$_ids"
+  # 记下用户在默认模式下选中的源：之后开优选、再关优选时要回退到它
+  conf_set LAST_SINGLE_SOURCE "$_ids"
 fi
 
 enforce_source_selection || { echo "源选择收敛失败"; exit 1; }

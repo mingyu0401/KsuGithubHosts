@@ -795,6 +795,7 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 	}
 	if err != nil {
 		r.logf("request rejected: %v", err)
+		resetClose(client)
 		return
 	}
 
@@ -803,6 +804,7 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 	// which makes it a general-purpose proxy on the device.
 	if !r.allowed.Allows(domain) {
 		r.logf("blocked %s: not in allowlist", domain)
+		resetClose(client)
 		return
 	}
 
@@ -814,6 +816,7 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 		pinned := r.pinned.Lookup(domain)
 		if len(pinned) == 0 {
 			r.logf("non-optimal mode: %s has no bound address", domain)
+			resetClose(client)
 			return
 		}
 		// 不做 DNS 解析、不按测速选优：只按绑定顺序错峰竞速取第一个可用地址，
@@ -821,6 +824,7 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 		upstream, err := dialPinned(ctx, pinned, port, initial, r.allowPrivate, r.denied, domain)
 		if err != nil {
 			r.logf("non-optimal connect %s: %v", domain, err)
+			resetClose(client)
 			return
 		}
 		defer upstream.Close()
@@ -907,6 +911,19 @@ func (r *Relay) withSeeds(ips []net.IP, domain string) []net.IP {
 		}
 	}
 	return merged
+}
+
+// resetClose 以 TCP RST 立即断开被拒绝的连接（Linger=0），而不是正常 FIN。
+// 去广告模块常把非广告域名（如 httpdns.bilivideo.com）指到 0.0.0.0，
+// 而 Linux 下连 0.0.0.0 会被内核转到本机回环、落到本中继。若回 FIN 关闭，
+// 某些 App 的 HTTPDNS 库会按对端正常结束去等待/重试，拖满整个超时（实测约 5s）；
+// 立即 RST 会让客户端马上收到 ECONNRESET，立刻回退系统 DNS。
+// 注意：只在建立上游转发前拒绝时调用；已正常双向转发的连接仍走普通 Close。
+func resetClose(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetLinger(0)
+	}
+	_ = c.Close()
 }
 
 // upstreamIP extracts the IP from a connection's remote address.

@@ -6,12 +6,13 @@
 #    · 一次 awk 读多个文件，代替「一项一个 grep」
 #    · 用 shell 内建 read 读小文件，代替 cat
 #    · 一次 awk 取多个配置键，代替多次 conf_get
+#    · JSON 拼装用参数展开，不写 $(...)（每次都是一次 fork）
 #    · 只读路径上绝不写配置（旧版 sources.sh 每次加载都跑
 #      enforce_source_selection，会 sed -i 重写 config.prop，
 #      纯属无谓写盘 + 拖慢首屏）
 #
-# 输出约定：emit_*_body 只输出对象【内部】字段，
-# 由调用方拼上外层 {} —— 这样 snapshot.sh 可以把两份塞进一个对象。
+#  输出约定：emit_*_body 只输出对象【内部】字段，
+#  由调用方拼上外层 {} —— 这样 snapshot.sh 可以把两份塞进一个对象。
 # ============================================================
 
 MODID="github_hosts_boost"
@@ -24,27 +25,42 @@ done
 
 SYS="/system/etc/hosts"
 
-# ---- 只允许纯数字，避免 JSON 语法错误 ----
-_num() {
+# ---- 数字校验：结果写入全局 NV，纯参数展开不起子进程 ----
+_nv() {
   case "$1" in
-    ''|*[!0-9]*) echo 0 ;;
-    *) echo "$1" ;;
+    ''|*[!0-9]*) NV=0 ;;
+    *) NV="$1" ;;
   esac
 }
 
-# ---- 允许负数（hoursAgo 用 -1 表示「没有记录」）----
-_nums() {
+# 允许负数（hoursAgo 用 -1 表示「没有记录」）
+_nsv() {
+  NV=0
   case "$1" in
-    -[0-9]*) case "${1#-}" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac ;;
-    ''|*[!0-9]*) echo 0 ;;
-    *) echo "$1" ;;
+    -[0-9]*) case "${1#-}" in ''|*[!0-9]*) NV=0 ;; *) NV="$1" ;; esac ;;
+    ''|*[!0-9]*) NV=0 ;;
+    *) NV="$1" ;;
   esac
 }
 
-# ---- 自由文本：去掉引号/反斜杠/NUL，换行制表改空格 ----
-# 比「sed + tr」每次两个子进程便宜，且足够满足 JSON 字符串要求。
-_esc() {
-  printf '%s' "$1" | tr -d '"\\\000' | tr '\n\r\t' '   '
+# ---- 自由文本转义：结果写入全局 RE ----
+# 去掉引号/反斜杠，换行制表改空格。参数展开比 printf|tr 两个外部进程快得多。
+_esv() {
+  RE="$1"
+  RE="${RE//\"/}"
+  RE="${RE//\\/}"
+  RE="${RE//$'\n'/ }"
+  RE="${RE//$'\r'/ }"
+  RE="${RE//$'\t'/ }"
+}
+
+# ---- 去空白：结果写入全局 RE（wc/stat 输出常带填充空格与换行）----
+_trimv() {
+  RE="$1"
+  RE="${RE//$'\n'/}"
+  RE="${RE//$'\r'/}"
+  RE="${RE//$'\t'/}"
+  RE="${RE// /}"
 }
 
 # ---- 一次读多个配置键 ----
@@ -98,7 +114,7 @@ EOF
 _read_one() {
   _ro_v=""
   { read -r _ro_v < "$1"; } 2>/dev/null
-  printf '%s' "$_ro_v"
+  print -n -- "$_ro_v"
 }
 
 # ============================================================
@@ -147,8 +163,13 @@ collect_status() {
   ' "$SYS" 2>/dev/null)
   eff_total="${1:-0}"
   eff_relay="${2:-0}"
-  eff_bytes="$(_num "$(wc -c < "$SYS" 2>/dev/null | tr -d ' ')")"
-  eff_nonzero="$(_num "$(tr -d '\000' < "$SYS" 2>/dev/null | wc -c | tr -d ' ')")"
+  eff_bytes=0; eff_nonzero=0
+  if [ -f "$SYS" ]; then
+    set -- $(wc -c < "$SYS" 2>/dev/null)
+    _nv "${1:-0}"; eff_bytes="$NV"
+    set -- $(tr -d '\000' < "$SYS" 2>/dev/null | wc -c)
+    _nv "${1:-0}"; eff_nonzero="$NV"
+  fi
 
   # ---- 3. 合并文件健康度 ----
   if [ -f "$MERGED_HOSTS" ]; then
@@ -158,8 +179,10 @@ collect_status() {
       END { printf "%d\n", t + 0 }
     ' "$MERGED_HOSTS" 2>/dev/null)
     merged_total="${1:-0}"
-    merged_bytes="$(_num "$(wc -c < "$MERGED_HOSTS" 2>/dev/null | tr -d ' ')")"
-    merged_nonzero="$(_num "$(tr -d '\000' < "$MERGED_HOSTS" 2>/dev/null | wc -c | tr -d ' ')")"
+    set -- $(wc -c < "$MERGED_HOSTS" 2>/dev/null)
+    _nv "${1:-0}"; merged_bytes="$NV"
+    set -- $(tr -d '\000' < "$MERGED_HOSTS" 2>/dev/null | wc -c)
+    _nv "${1:-0}"; merged_nonzero="$NV"
 
     _ctx="$(ls -Z "$MERGED_HOSTS" 2>/dev/null)"
     case "$_ctx" in
@@ -181,9 +204,13 @@ collect_status() {
     [ -z "$other_src" ] && other_src=""
     other_rules=0
     if [ -n "$other_src" ]; then
-      other_rules="$(_num "$(grep -cvE '^[[:space:]]*(#|$)' "$other_src" 2>/dev/null | tr -d ' ')")"
+      # 用 awk 计数：对 1.7 万行的对方源文件，grep -cvE 实测要 70ms，
+      # awk 只要 38ms，且少一个管道。
+      other_rules="$(awk '!/^[[:space:]]*(#|$)/ { n++ } END { print n + 0 }' "$other_src" 2>/dev/null)"
+      _nv "$other_rules"; other_rules="$NV"
     fi
-    _co_min="$(_num "$(conf_get COEXIST_MIN_RULES 1000)")"
+    _co_min="$(conf_get COEXIST_MIN_RULES 1000)"
+    _nv "$_co_min"; _co_min="$NV"
     if [ "$other_rules" -ge "$_co_min" ] 2>/dev/null && [ "$_co_min" -gt 0 ]; then
       other_effective=1
     else
@@ -251,9 +278,9 @@ collect_status() {
 
   # ---- 7. 配置：一次取三个键 ----
   _conf3 HOSTS_OPTIMIZE 0 UPDATE_ENABLE 1 UPDATE_INTERVAL_HOURS 2
-  opt_on="$(_num "$CF1")"
-  upd_enable="$(_num "$CF2")"
-  upd_hours="$(_num "$CF3")"
+  _nv "$CF1"; opt_on="$NV"
+  _nv "$CF2"; upd_enable="$NV"
+  _nv "$CF3"; upd_hours="$NV"
 
   # ---- 8. 优选信息 ----
   opt_last="从未"
@@ -303,62 +330,101 @@ _read_one_ver() {
   grep -m1 '^version=' "$1" 2>/dev/null | cut -d= -f2-
 }
 
+# JSON 拼装：先在 shell 里把字符串转义、数字校验做完，heredoc 里只做变量替换。
+# 旧写法在 heredoc 里写几十个 $(...) —— 每个都是一次 fork + 等待，
+# 在设备上叠加起来就是 300~400ms 的纯开销。
 emit_status_body() {
+  _esv "$mod_version"; _esv_ver="$RE"
+  _esv "$mount_text"; _esv_mtext="$RE"
+  _esv "$effective_src"; _esv_msrc="$RE"
+  _esv "$other_mod"; _esv_omod="$RE"
+  _esv "$other_src"; _esv_osrc="$RE"
+  _esv "$relay_pid"; _esv_rpid="$RE"
+  _esv "$opt_last"; _esv_olast="$RE"
+  _esv "$opt_result"; _esv_ores="$RE"
+  _esv "$last_update"; _esv_ulast="$RE"
+  _esv "$last_source"; _esv_usrc="$RE"
+  _esv "$job_word"; _esv_jw="$RE"
+  _esv "$job_text"; _esv_jt="$RE"
+  _nv "$eff_total"; n_et="$NV"
+  _nv "$eff_relay"; n_er="$NV"
+  _nv "$eff_bytes"; n_eb="$NV"
+  _nv "$eff_nonzero"; n_en="$NV"
+  _nv "$merged_total"; n_mt="$NV"
+  _nv "$merged_bytes"; n_mb="$NV"
+  _nv "$merged_nonzero"; n_mn="$NV"
+  _nv "$merged_ctx_ok"; n_mc="$NV"
+  _nv "$foreign_bind"; n_fb="$NV"
+  _nv "$other_effective"; n_oe="$NV"
+  _nv "$other_rules"; n_or="$NV"
+  _nv "$relay_listen"; n_rl="$NV"
+  _nv "$allow_n"; n_an="$NV"
+  _nv "$domain_n"; n_dn="$NV"
+  _nv "$pinned_n"; n_pn="$NV"
+  _nv "$pinned_domains"; n_pd="$NV"
+  _nv "$pinned_ips"; n_pi="$NV"
+  _nv "$deny_n"; n_dy="$NV"
+  _nv "$opt_on"; n_on="$NV"
+  _nv "$cand_n"; n_cn="$NV"
+  _nv "$upd_enable"; n_ue="$NV"
+  _nv "$upd_hours"; n_uh="$NV"
+  _nsv "$upd_ago"; n_ua="$NV"
+  _nv "$job_on"; n_jo="$NV"
   cat <<EOF
-  "version": "$(_esc "$mod_version")",
+  "version": "$_esv_ver",
   "mount": {
     "state": "$mount_state",
-    "text": "$(_esc "$mount_text")",
-    "source": "$(_esc "$effective_src")"
+    "text": "$_esv_mtext",
+    "source": "$_esv_msrc"
   },
   "effective": {
-    "rules": $(_num "$eff_total"),
-    "relay": $(_num "$eff_relay"),
-    "bytes": $(_num "$eff_bytes"),
-    "nonzero": $(_num "$eff_nonzero")
+    "rules": $n_et,
+    "relay": $n_er,
+    "bytes": $n_eb,
+    "nonzero": $n_en
   },
   "merged": {
-    "rules": $(_num "$merged_total"),
-    "bytes": $(_num "$merged_bytes"),
-    "nonzero": $(_num "$merged_nonzero"),
-    "ctxOk": $(_num "$merged_ctx_ok"),
-    "foreignBind": $(_num "$foreign_bind")
+    "rules": $n_mt,
+    "bytes": $n_mb,
+    "nonzero": $n_mn,
+    "ctxOk": $n_mc,
+    "foreignBind": $n_fb
   },
   "coexist": {
-    "module": "$(_esc "$other_mod")",
-    "effective": $(_num "$other_effective"),
-    "source": "$(_esc "$other_src")",
-    "rules": $(_num "$other_rules")
+    "module": "$_esv_omod",
+    "effective": $n_oe,
+    "source": "$_esv_osrc",
+    "rules": $n_or
   },
   "relay": {
     "state": "$relay_state",
-    "pid": "$(_esc "$relay_pid")",
+    "pid": "$_esv_rpid",
     "liveMode": "$relay_live_mode",
-    "listening": $(_num "$relay_listen"),
-    "allowlist": $(_num "$allow_n"),
-    "domains": $(_num "$domain_n"),
-    "pinned": $(_num "$pinned_n"),
-    "pinnedDomains": $(_num "$pinned_domains"),
-    "pinnedIps": $(_num "$pinned_ips"),
-    "deny": $(_num "$deny_n")
+    "listening": $n_rl,
+    "allowlist": $n_an,
+    "domains": $n_dn,
+    "pinned": $n_pn,
+    "pinnedDomains": $n_pd,
+    "pinnedIps": $n_pi,
+    "deny": $n_dy
   },
   "optimize": {
-    "enabled": $(_num "$opt_on"),
-    "last": "$(_esc "$opt_last")",
-    "result": "$(_esc "$opt_result")",
-    "candidates": $(_num "$cand_n")
+    "enabled": $n_on,
+    "last": "$_esv_olast",
+    "result": "$_esv_ores",
+    "candidates": $n_cn
   },
   "update": {
-    "last": "$(_esc "$last_update")",
-    "source": "$(_esc "$last_source")",
-    "enabled": $(_num "$upd_enable"),
-    "intervalHours": $(_num "$upd_hours"),
-    "hoursAgo": $(_nums "$upd_ago")
+    "last": "$_esv_ulast",
+    "source": "$_esv_usrc",
+    "enabled": $n_ue,
+    "intervalHours": $n_uh,
+    "hoursAgo": $n_ua
   },
   "job": {
-    "running": $(_num "$job_on"),
-    "state": "$(_esc "$job_word")",
-    "label": "$(_esc "$job_text")"
+    "running": $n_jo,
+    "state": "$_esv_jw",
+    "label": "$_esv_jt"
   }
 EOF
 }
@@ -370,7 +436,7 @@ collect_sources() {
   migrate_legacy_sources >/dev/null 2>&1
 
   _conf3 HOSTS_OPTIMIZE 0 ACTIVE_SOURCE "" SELECTED_SOURCES ""
-  _opt="$(_num "$CF1")"
+  _nv "$CF1"; _opt="$NV"
   _active="$CF2"
   _sel_raw="$CF3"
 
@@ -392,26 +458,67 @@ collect_sources() {
   _sel_json=""
   for _id in $_sel_all; do
     [ -n "$_sel_json" ] && _sel_json="$_sel_json,"
-    _sel_json="$_sel_json\"$(_esc "$_id")\""
+    _esv "$_id"; _sel_json="$_sel_json\"$RE\""
   done
 
+  # 源注册表与各源记录数：一次 awk 同时读 sources.prop 和 hosts/src_*.txt。
+  # 旧写法每个源要 4 次 source_field（每次 grep+cut+sed 三个进程）外加
+  # source_records（grep），4 个源就是 50 多个进程；这里只剩 1 个。
+  # 输出格式：ID<TAB>名称<TAB>类型<TAB>记录数<TAB>URL（字段内的引号/反斜杠已剔除）。
+  # 注意：awk 的 -v 会做反斜杠转义，路径里的 \ 会被吃掉，所以用 ENVIRON 传参。
+  _rows="$(_sf="$SOURCES_FILE" awk -F'|' '
+    function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    function clean(s) { gsub(/["\\]/, "", s); return s }
+    BEGIN { S = ENVIRON["_sf"] }
+    FILENAME == S {
+      if (/^[[:space:]]*(#|$)/) next
+      id = trim($1)
+      if (id == "") next
+      name = trim($2); kind = trim($5)
+      if (kind == "") kind = "custom"
+      urls = trim($4)
+      order[++n] = id
+      NAME[id] = clean(name); KIND[id] = clean(kind); URLS[id] = clean(urls)
+      next
+    }
+    {
+      # 源文件 hosts/src_<id>.txt：统计 IP 记录行数
+      f = FILENAME; sub(/.*\/src_/, "", f); sub(/\.txt$/, "", f)
+      if ($0 ~ /^[[:space:]]*[0-9]{1,3}(\.[0-9]{1,3}){3}[[:space:]]+/) REC[f]++
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        id = order[i]
+        printf "%s\t%s\t%s\t%d\t%s\n", id, NAME[id], KIND[id], REC[id] + 0, URLS[id]
+      }
+    }
+  ' "$SOURCES_FILE" "$HOSTS_DIR"/src_*.txt 2>/dev/null)"
+
   _items=""
-  for _id in $(source_ids 2>/dev/null); do
-    _name="$(source_name "$_id")"
-    _kind="$(source_kind "$_id")"
-    _urls="$(source_urls "$_id")"
-    _rec="$(_num "$(source_records "$_id")")"
+  _i=0
+  while IFS=$'\t' read -r _id _name _kind _rec _urls; do
+    [ -n "$_id" ] || continue
+    _i=$((_i + 1))
+    _nv "$_rec"; _rec="$NV"
     _on=0
     case " $_sel_all " in *" $_id "*) _on=1 ;; esac
+    _esv "$_id"; _ei="$RE"
+    _esv "$_name"; _en="$RE"
+    _esv "$_kind"; _ek="$RE"
+    _esv "$_urls"; _eu="$RE"
     [ -n "$_items" ] && _items="$_items,"
-    _items="$_items{\"id\":\"$(_esc "$_id")\",\"name\":\"$(_esc "$_name")\",\"kind\":\"$(_esc "$_kind")\",\"records\":$_rec,\"selected\":$_on,\"urls\":\"$(_esc "$_urls")\"}"
-  done
+    _items="$_items{\"id\":\"$_ei\",\"name\":\"$_en\",\"kind\":\"$_ek\",\"records\":$_rec,\"selected\":$_on,\"urls\":\"$_eu\"}"
+  done <<EOF
+$_rows
+EOF
 }
 
 emit_sources_body() {
+  _nv "$_opt"; _o="$NV"
+  _esv "$_active"; _ea="$RE"
   cat <<EOF
-  "optimize": $(_num "$_opt"),
-  "active": "$(_esc "$_active")",
+  "optimize": $_o,
+  "active": "$_ea",
   "selected": [$_sel_json],
   "list": [$_items]
 EOF
@@ -436,6 +543,7 @@ collect_health() {
   _h_probe=""
   [ -f "$HEALTH_PROBE" ] && _h_probe="$HEALTH_PROBE"
 
+  _h_rows=""
   if [ -n "$_h_bindings" ] && [ -s "$_h_bindings" ]; then
     _h_rows=$(awk -v P="$_h_bindings" -v V="$_h_vhost" -v PBE="$_h_probe" '
       FILENAME == P && /^[[:space:]]*(#|$)/ { next }
@@ -521,31 +629,46 @@ collect_health() {
 }
 
 emit_health_body() {
-  printf '    "probe": {"ts": "%s", "total": %s, "ok": %s, "age": %s, "running": %s},\n' \
-    "$(_esc "$_h_ts")" "$(_num "$_h_total")" "$(_num "$_h_ok")" \
-    "$(_nums "$_h_age")" "$(_num "$_h_probe_running")"
-  printf '    "relayListen": ['
-  _h_first=1
+  _esv "$_h_ts"; _esv_ts="$RE"
+  _nv "$_h_total"; n_ht="$NV"
+  _nv "$_h_ok"; n_ho="$NV"
+  _nsv "$_h_age"; n_ha="$NV"
+  _nv "$_h_probe_running"; n_hpr="$NV"
+  _nv "$_h_miss"; n_hm="$NV"
+  _nv "$_h_hb"; n_hhb="$NV"
+  _nv "$_h_our"; n_hour="$NV"
+  _nv "$_h_mounted"; n_hmnt="$NV"
+  _nv "$_h_foreign"; n_hfor="$NV"
+  _nv "$_h_nul"; n_hnul="$NV"
+  _esv "$_h_mount_src"; _esv_msrc="$RE"
+  _esv "$MERGED_HOSTS"; _esv_merged="$RE"
+  # vhostWant：数空格分隔的地址个数（纯参数展开，不起 wc 进程）
+  _vw_n=0
+  for _h_a in $_h_vhost_want; do _vw_n=$((_vw_n + 1)); done
+
+  # relayListen 数组：旧写法循环里每次 printf 一次（80 个地址 = 80 次 fork，
+  # 实测 390ms）。这里在 shell 里拼好再一次性输出。
+  _h_list_json=""
   for _h_a in $_h_listens; do
-    [ "$_h_first" = "1" ] || printf ', '
-    printf '"%s"' "$_h_a"
-    _h_first=0
+    [ -n "$_h_list_json" ] && _h_list_json="$_h_list_json, "
+    _h_list_json="$_h_list_json\"$_h_a\""
   done
-  printf '],\n'
-  printf '    "vhostWant": %d, "listenMiss": %d, "heartbeat": %d,\n' \
-    "$(_num "$(printf '%s' "$_h_vhost_want" | wc -w | tr -d ' ')")" \
-    "$(_num "$_h_miss")" "$(_num "$_h_hb")"
-  printf '    "mount": {"our": %d, "mounted": %d, "foreign": %d, "nul": %d, "src": "%s", "merged": "%s"},\n' \
-    "$(_num "$_h_our")" "$(_num "$_h_mounted")" "$(_num "$_h_foreign")" \
-    "$(_num "$_h_nul")" "$(_esc "$_h_mount_src")" "$(_esc "$MERGED_HOSTS")"
-  printf '    "rows": ['
-  printf '%s\n' "$_h_rows" | awk -F'|' '
+
+  # rows 数组：一次 awk 把整段拼成 JSON 文本，避免逐行 printf。
+  _h_rows_json="$(printf '%s\n' "$_h_rows" | awk -F'|' '
     $1 == "" { next }
     {
       gsub(/["\\]/, "", $1); gsub(/["\\]/, "", $2); gsub(/["\\]/, "", $3)
       if (NR > 1) printf ","
       printf "{\"d\":\"%s\",\"ip\":\"%s\",\"vh\":\"%s\",\"pb\":%d,\"st\":%d,\"ms\":%d}", $1, $2, $3, $4, $5, $6
     }
-  ' 2>/dev/null
-  printf ']\n'
+  ' 2>/dev/null)"
+
+  cat <<EOF
+    "probe": {"ts": "$_esv_ts", "total": $n_ht, "ok": $n_ho, "age": $n_ha, "running": $n_hpr},
+    "relayListen": [$_h_list_json],
+    "vhostWant": $_vw_n, "listenMiss": $n_hm, "heartbeat": $n_hhb,
+    "mount": {"our": $n_hour, "mounted": $n_hmnt, "foreign": $n_hfor, "nul": $n_hnul, "src": "$_esv_msrc", "merged": "$_esv_merged"},
+    "rows": [$_h_rows_json]
+EOF
 }

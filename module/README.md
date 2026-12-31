@@ -47,7 +47,8 @@ hosts：GitHub 域名 → 127.0.0.1
 
 **不变量**：默认模式下 `SELECTED_SOURCES` 会被强制收敛成 `ACTIVE_SOURCE` 单个值，
 不会出现「关了优选却还选中两个源」。优选模式下 `ACTIVE_SOURCE` 取 `SELECTED_SOURCES`
-首项，所以关掉优选时收敛到哪个源是确定的。
+首项。开启优选时默认选中全部源，并把开启前的单源记入 `LAST_SINGLE_SOURCE`；关闭优选时
+自动回退到 `LAST_SINGLE_SOURCE`（优选模式下只选一个源时也会更新它）。
 
 ### 优选引擎判据
 

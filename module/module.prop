@@ -1,6 +1,6 @@
 id=github_hosts_boost
 name=GitHub Hosts 加速
-version=v3.0.11
-versionCode=311
+version=v3.0.13
+versionCode=313
 author=酷安@明雨MY
 description=功能：hosts 指向本地中继端到端转发（不装证书、不解密 TLS），绕过浏览器自带安全 DNS。实测在校园网下合法地以 20MB/s 访问 GitHub。仅本人双机测试。

@@ -13,6 +13,7 @@
 - **自动维护** — 默认每 2 小时更新规则，下载失败时保留旧规则，守护进程检查并恢复异常挂载与中继。
 - **WebUI** — 查看模块状态、实时连通性（仅 WebUI 可见时）、域名绑定、HTTPS 连通探测和日志，支持更新规则、切换来源与重新挂载。
 - **规则共存** — 自动检测可用的去广告 Hosts 模块规则并合并，保留双方规则。
+- **HTTPDNS 保护** — 合并时放行 `httpdns.bilivideo.com`（可在 `HTTPDNS_PROTECT_DOMAINS` 配置），避免被去广告规则指向 `0.0.0.0` 后落入本地中继导致 HTTPDNS 超时；误入中继的拒绝连接立即回 TCP RST。
 
 ## 使用方式
 
@@ -32,6 +33,8 @@ sh /data/adb/modules/github_hosts_boost/apply_now.sh
 | --- | --- | --- |
 | 默认（推荐） | 单源，默认 GitHub520 | 基于绑定表连接，同域备用 IP 自动尝试 |
 | Hosts 优选（实验性） | 可同时选择多源 | 多轮 TCP 延迟测量及 TLS + HTTP 响应验证，排序候选 IP |
+
+开启优选模式时默认选中全部源，退出优选时自动回退到开启前（或优选内单选时）最后选择的单个源。
 
 内置来源：[GitHub520](https://github.com/521xueweihan/GitHub520)、[ineo6/hosts](https://github.com/ineo6/hosts)、[godfather1103/github-hosts](https://github.com/godfather1103/github-hosts)、[ittuann/GitHub-IP-hosts](https://github.com/ittuann/GitHub-IP-hosts)。
 

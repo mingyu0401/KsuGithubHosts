@@ -316,6 +316,13 @@ daemon_build_id() {
 }
 
 # 列出本模块所有 daemon.sh 实例的 pid（可排除指定 pid，通常传 $$）
+#
+# 性能：旧写法对 900 多个 /proc/<pid> 每个起一次 tr 子进程读 cmdline，
+# 设备负载高时一次扫描要几十秒（实测 apply_now 的 ensure_daemon 卡了 35~43s，
+# 期间把 relay 也带着重启、WebUI 的「重新挂载」按钮整段冻住）。
+# 先用内建 read 读 comm 过滤掉绝大多数进程（零 fork），只对 shell 进程
+# 再读 cmdline；而且读到含 \0 的 cmdline 用参数展开替换成空格，
+# 仍然不起子进程。实测整次扫描 ~70ms。
 daemon_pids() {
   _dp_skip="$1"
   for _dp in /proc/[0-9]*; do
@@ -323,9 +330,17 @@ daemon_pids() {
     # 内核会放出 /proc/8350_reg 这类非进程节点（高通），必须用纯数字过滤
     case "$_dp_id" in ''|*[!0-9]*) continue ;; esac
     [ "$_dp_id" = "$_dp_skip" ] && continue
-    # 进程可能在这一瞬间退出，读 cmdline 要用子 shell 包一层，
-    # 否则 mksh 会把「打不开文件」的报错直接打到调用方终端上
-    _dp_cmd="$( ( tr '\0' ' ' < "$_dp/cmdline" ) 2>/dev/null )"
+    # 守护进程都是 sh 跑的：comm 不是 shell 的直接跳过（不打开 cmdline）
+    _dp_comm=""
+    { read -r _dp_comm < "$_dp/comm"; } 2>/dev/null
+    case "$_dp_comm" in
+      sh|ksh|mksh|ash|busybox|dash) : ;;
+      *) continue ;;
+    esac
+    # 进程可能在这一瞬间退出，读失败就当没有 cmdline（子 shell 包一层，
+    # 否则 mksh 会把「打不开文件」的报错直接打到调用方终端上）。
+    # 注意 read 读没有换行结尾的 cmdline 会返回 1，但变量已经赋值，所以用 ; 不用 &&。
+    _dp_cmd="$( ( read -r _dp_raw < "$_dp/cmdline" 2>/dev/null; print -n -- "$_dp_raw" ) 2>/dev/null )"
     case "$_dp_cmd" in
       # 规范路径；另外兼容「在模块目录里 sh lib/daemon.sh」的相对写法
       *"$MODID/lib/daemon.sh"*|"sh lib/daemon.sh"*|"sh ./lib/daemon.sh"*)

@@ -49,6 +49,34 @@ else
   ui_print "- 已存在系统 hosts 备份，保留"
 fi
 
+# ---- 覆盖安装（升级）时保留用户已有配置与自定义源 ----
+# KernelSU / Magisk 安装更新包时先解压到 modules_update/<id>（或临时目录），
+# $MODPATH 里放的是压缩包默认配置。若旧安装目录存在，把用户配置与本地已下载的
+# 源文件带过来，避免更新后源选择、优选开关与自定义源被重置。
+_OLD_DIR="/data/adb/modules/$MODID"
+if [ -d "$_OLD_DIR" ] && [ "$_OLD_DIR" != "$MODPATH" ]; then
+  if [ -f "$_OLD_DIR/conf/config.prop" ]; then
+    cp -f "$_OLD_DIR/conf/config.prop" "$MODPATH/conf/config.prop"
+    # 新版本新增的键若旧配置没有，补齐默认值
+    for _k in LAST_SINGLE_SOURCE HTTPDNS_PROTECT HTTPDNS_PROTECT_DOMAINS; do
+      if ! grep -q "^${_k}=" "$MODPATH/conf/config.prop" 2>/dev/null; then
+        case "$_k" in
+          LAST_SINGLE_SOURCE) echo "LAST_SINGLE_SOURCE=$(grep '^ACTIVE_SOURCE=' "$MODPATH/conf/config.prop" | head -1 | cut -d= -f2-)" ;;
+          HTTPDNS_PROTECT) echo "HTTPDNS_PROTECT=1" ;;
+          HTTPDNS_PROTECT_DOMAINS) echo "HTTPDNS_PROTECT_DOMAINS=httpdns.bilivideo.com" ;;
+        esac >> "$MODPATH/conf/config.prop"
+      fi
+    done
+  fi
+  [ -f "$_OLD_DIR/conf/sources.prop" ] && cp -f "$_OLD_DIR/conf/sources.prop" "$MODPATH/conf/sources.prop"
+  [ -f "$_OLD_DIR/hosts/custom_hosts.txt" ] && cp -f "$_OLD_DIR/hosts/custom_hosts.txt" "$MODPATH/hosts/custom_hosts.txt"
+  [ -f "$_OLD_DIR/hosts/system_hosts.bak" ] && cp -f "$_OLD_DIR/hosts/system_hosts.bak" "$MODPATH/hosts/system_hosts.bak"
+  for _sf in "$_OLD_DIR"/hosts/src_*.txt; do
+    [ -f "$_sf" ] && cp -f "$_sf" "$MODPATH/hosts/$(basename "$_sf")"
+  done
+  ui_print "- 已保留原有配置与自定义源"
+fi
+
 # ---- 校验源注册表与预置规则 ----
 if [ -f "$MODPATH/conf/sources.prop" ]; then
   _srcs="$(grep -cvE '^[[:space:]]*(#|$)' "$MODPATH/conf/sources.prop" 2>/dev/null | tr -d ' ')"

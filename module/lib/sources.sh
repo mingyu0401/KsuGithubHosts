@@ -181,7 +181,13 @@ enforce_source_selection() {
     conf_set ACTIVE_SOURCE "$_primary"
   else
     # ---- 默认模式：只能一个 ----
-    _a="$(conf_get ACTIVE_SOURCE "")"
+    # 优先用「上次在默认模式选中的源」（LAST_SINGLE_SOURCE），再退回 ACTIVE_SOURCE，
+    # 最后退回注册表第一项。这样从优选模式退出时，能回到进入优选前选的那个源，
+    # 而不是优选多选里的第一个（那个只是内部按字母/顺序取的首项）。
+    _a="$(conf_get LAST_SINGLE_SOURCE "")"
+    if ! source_exists "$_a"; then
+      _a="$(conf_get ACTIVE_SOURCE "")"
+    fi
     source_exists "$_a" || _a="$_first_all"
     conf_set ACTIVE_SOURCE "$_a"
     # 关键：无论之前多选了几个，这里强制收敛成一个。

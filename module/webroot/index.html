@@ -52,8 +52,14 @@ body {
   font-size: 14px;
   line-height: 1.6;
 }
-.root { padding-top: var(--window-inset-top, 0); padding-bottom: calc(var(--window-inset-bottom, 0) + 24px); }
-.wrap { max-width: 720px; margin: 0 auto; padding: 16px; }
+.root { padding-bottom: calc(var(--window-inset-bottom, 0) + 24px); }
+.wrap { max-width: 720px; margin: 0 auto; padding: 0 16px 16px; }
+.topbar {
+  position: sticky; top: 0; z-index: 50; background: var(--bg);
+  padding-top: calc(var(--window-inset-top, 0) + 12px); padding-bottom: 10px;
+}
+.topbar .sub { margin-bottom: 10px; }
+.topbar .tabs { margin-bottom: 0; }
 
 header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
 h1 { font-size: 17px; font-weight: 500; margin: 0; }
@@ -149,10 +155,13 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
 .note.warn { color: var(--warn); }
 
 /* 源开关 */
-.src { display: flex; align-items: center; gap: 12px; padding: 10px 0; }
+.src { display: flex; align-items: flex-start; gap: 12px; padding: 10px 0; }
 .src + .src { border-top: 1px solid var(--border); }
+.src.sel { background: var(--ok-bg); border-radius: 8px; padding: 10px 8px; margin: 0 -8px; }
+.src.sel + .src { border-top-color: transparent; }
 .src .info { flex: 1; min-width: 0; }
 .src .name { font-size: 13px; font-weight: 500; color: var(--text); }
+.src.sel .name { color: var(--ok); }
 .src .desc { font-size: 11.5px; color: var(--text-3); margin-top: 2px; line-height: 1.5; }
 .switch { position: relative; width: 44px; height: 24px; flex: none; }
 .switch input { opacity: 0; width: 0; height: 0; }
@@ -232,6 +241,7 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
 <body>
 <div class="root"><div class="wrap">
 
+<div class="topbar">
 <header>
   <h1>GitHub Hosts 加速</h1>
   <span class="ver" id="ver">—</span>
@@ -243,6 +253,7 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
   <button class="tab" data-p="health">健康面板</button>
   <button class="tab" data-p="access">访问日志</button>
   <button class="tab" data-p="module">模块日志</button>
+</div>
 </div>
 
 <div id="errbox"></div>
@@ -309,7 +320,7 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
     <div class="src">
       <div class="info">
         <div class="name">开启优选</div>
-        <div class="desc">开启后可同时选多个源，模块会对每个域名对应的多个 IP 实测速度，挑出最快且确实服务该域名的一条，产出新的绑定表。关闭时只能选一个源，域名与 IP 按该源 hosts 严格绑定。</div>
+        <div class="desc">开启后默认选中全部源，模块会对每个域名对应的多个 IP 实测速度，挑出最快且确实服务该域名的一条，产出新的绑定表。关闭时自动回退到开启前选择的源，域名与 IP 按该源 hosts 严格绑定。</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="sw-opt">
@@ -328,7 +339,7 @@ button.btn.pri { background: var(--accent-bg); color: var(--accent); border-colo
     <div class="rows">
       <span class="k">上次更新</span><span class="v" id="u-last">—</span>
       <span class="k">更新间隔</span><span class="v" id="u-time">—</span>
-      <span class="k">命中地址</span><span class="v mono dim" id="u-src">—</span>
+      <span class="k">上次命中源</span><span class="v mono dim" id="u-src">—</span>
     </div>
   </div>
 
@@ -510,8 +521,6 @@ function setBadge(id, textId, cls, text) {
    每次 exec 都有固定开销。首屏只发一个请求，别再发两个。 */
 let lastStatus = null;
 let lastSources = null;
-let perfLogged = false;
-const jsStart = (typeof performance !== "undefined" && performance.now) ? performance.now() : 0;
 
 async function loadSnapshot() {
   const box = $("errbox");
@@ -530,15 +539,16 @@ async function loadSnapshot() {
     if (lastSources) renderSources(lastSources);
     renderJob(lastStatus && lastStatus.job);
     box.innerHTML = "";
-    const t2 = (performance.now ? performance.now() : 0);
-    if (!perfLogged) {
-      perfLogged = true;
-      /* 记一行耗时分解：js=页面导航到脚本执行 / exec=exec 往返
-         gen=设备侧采集 / render=解析+渲染。exec-gen 就是桥接开销。 */
-      const line = "js=" + Math.round(jsStart) + "ms exec=" + Math.round(t1 - t0) +
-        "ms gen=" + Number(data.genMs || 0) + "ms render=" + Math.round(t2 - t1) + "ms";
-      exec("sh " + WEB + "/perf.sh " + shq(line), {}).catch(() => {});
-    }
+    /* 记录采集耗时（localStorage 跨页面加载保留）：
+       设备负载高时 snapshot 会从 ~1s 涨到 40s，导致操作按钮体感「没反应」。
+       记录 gen/exec 便于确认卡在哪一段。 */
+    try {
+      const perf = JSON.parse(localStorage.getItem("ghbPerf") || "{}");
+      perf.gen = Number(data.genMs || 0);
+      perf.exec = Math.round(t1 - t0);
+      perf.ts = Date.now();
+      localStorage.setItem("ghbPerf", JSON.stringify(perf));
+    } catch (_) {}
   } catch (e) {
     box.innerHTML = '<div class="err-box">状态采集失败：' + escapeHtml(String(e.message || e)) + "</div>";
   }
@@ -553,12 +563,15 @@ function loadSources() { return loadSnapshot(); }
    exec 是同步阻塞的，所以不能在这里等；改为轮询 snapshot.sh 的 job 字段。 */
 let jobTimer = null;
 let jobWasRunning = false;
+let jobPollBusy = false;
 
 function scheduleJobPoll() {
   if (jobTimer) return;
   jobTimer = setInterval(() => {
     if (typeof document !== "undefined" && document.hidden) return;
-    loadSnapshot();
+    if (jobPollBusy) return;
+    jobPollBusy = true;
+    loadSnapshot().finally(() => { jobPollBusy = false; });
   }, 2000);
 }
 
@@ -591,6 +604,9 @@ function renderJob(j) {
         ? "后台应用失败，详见模块日志"
         : "已应用完成" + (j && j.label ? "（" + j.label + "）" : "");
     }
+    /* 后台任务结束可能改了源列表/绑定表：清掉签名让下一次快照重建源表 */
+    lastSourcesSig = "";
+    setTimeout(() => { if (!document.hidden) loadSnapshot(); }, 50);
   }
 }
 
@@ -759,9 +775,12 @@ function startHealthPoll() {
   if (hpTimer) return;
   hpTimer = setInterval(() => {
     if (document.hidden || !$("hp-auto").checked) return;
-    loadHealth();
+    if (hpPollBusy) return;
+    hpPollBusy = true;
+    loadHealth().finally(() => { hpPollBusy = false; });
   }, 3000);
 }
+let hpPollBusy = false;
 function stopHealthPoll() {
   if (hpTimer) { clearInterval(hpTimer); hpTimer = null; }
 }
@@ -940,16 +959,27 @@ function renderSources(d) {
   const modeNote = $("src-mode-note");
   if (modeNote) {
     modeNote.textContent = opt
-      ? "优选模式：可同时勾选多个源，同一域名的多个 IP 会实测后选最快。"
+      ? "优选模式：已默认选中全部源，可自行勾选要参与实测的源；同一域名的多个 IP 会实测后选最快。"
       : "默认模式：只能选一个源，域名与 IP 按该源 hosts 严格绑定。";
   }
+
+  /* 列表未变时不重建 DOM：多选时每次快照回来都重建整表，
+     会让用户正在点的复选框失焦/闪烁，连点看起来像卡死。
+     多选提交进行中也不重建：保留用户最新的勾选，等提交返回再对齐。 */
+  if (pickSending || pickPendingTimer) {
+    syncPickDom();
+    return;
+  }
+  const sig = opt + "|" + list.map(s => s.id + ":" + s.selected + ":" + (s.records || 0)).join(",");
+  if (sig === lastSourcesSig && box.querySelector(".pick")) return;
+  lastSourcesSig = sig;
 
   const type = opt ? "checkbox" : "radio";
   box.innerHTML = list.map(s => {
     const tag = s.kind === "custom" ? '<span class="tag">自定义</span>' : "";
     const del = s.kind === "custom"
       ? '<button class="del" data-del="' + escapeHtml(s.id) + '">删除</button>' : "";
-    return '<div class="src">' +
+    return '<div class="src' + (s.selected === 1 ? " sel" : "") + '">' +
       '<input class="pick" type="' + type + '" name="srcpick" data-id="' + escapeHtml(s.id) + '"' +
         (s.selected === 1 ? " checked" : "") + ">" +
       '<div class="info">' +
@@ -967,10 +997,40 @@ function renderSources(d) {
   });
 }
 
+let lastSourcesSig = "";
+
 function setSourcesBusy(busy) {
   document.querySelectorAll("#src-list .pick, #src-list .del").forEach(el => { el.disabled = busy; });
   const sw = $("sw-opt"); if (sw) sw.disabled = busy;
   const b = $("btn-add"); if (b) b.disabled = busy;
+}
+
+/* 多选过程中避免整页卡顿：
+   onPickChanged 会在每次勾选时发一次 ksu.exec（同步阻塞的 shell）。
+   连点几个复选框时这些 exec 会排队，且每次回来都整表 renderSources 重建 DOM，
+   表现为「勾一个卡一下、连点要等好几秒」。
+   这里做三件事：
+     1. 本地立即翻转勾选状态（不等脚本返回），界面立刻响应；
+     2. 合并连续点击：200ms 内的多次勾选只发一次 exec，提交最终的勾选集合；
+     3. 提交期间保留用户最新的勾选（不回滚成脚本返回的旧状态），
+        脚本返回后只在状态确实变化时重建源列表。 */
+let pickPendingTimer = null;
+let pickSending = false;
+let pickLatest = null;
+
+function syncPickDom() {
+  if (!lastSources) return;
+  const ids = pickLatest || [];
+  lastSources.selected = ids.slice();
+  (lastSources.list || []).forEach(s => { s.selected = ids.indexOf(s.id) >= 0 ? 1 : 0; });
+  const box = $("src-list");
+  if (box) {
+    box.querySelectorAll(".pick").forEach(el => {
+      el.checked = ids.indexOf(el.dataset.id) >= 0;
+      const row = el.closest(".src");
+      if (row) row.classList.toggle("sel", el.checked);
+    });
+  }
 }
 
 async function onPickChanged() {
@@ -989,14 +1049,22 @@ async function onPickChanged() {
   }
   if (!ids.length) { await loadSnapshot(); return; }
 
-  /* 先按用户勾选的结果本地渲染一次：脚本只做配置写入 + 快速重建，
-     真正耗时的下载与优选在后台，界面不该等它。 */
-  if (lastSources) {
-    lastSources.selected = ids.slice();
-    (lastSources.list || []).forEach(s => { s.selected = ids.indexOf(s.id) >= 0 ? 1 : 0; });
-    renderSources(lastSources);
-  }
+  /* 本地立即渲染：不重建整表 DOM，只同步勾选状态，点击立刻有反馈 */
+  pickLatest = ids.slice();
+  syncPickDom();
 
+  if (pickPendingTimer) clearTimeout(pickPendingTimer);
+  pickPendingTimer = setTimeout(() => {
+    pickPendingTimer = null;
+    sendPick();
+  }, 200);
+}
+
+async function sendPick() {
+  if (pickSending) return;          /* 正在提交：等它回来后用 pickLatest 再提交一次 */
+  if (!pickLatest || !pickLatest.length) return;
+  pickSending = true;
+  const ids = pickLatest.slice();
   const note = $("src-note");
   note.textContent = "正在应用选择…";
   setSourcesBusy(true);
@@ -1008,6 +1076,12 @@ async function onPickChanged() {
     note.textContent = "切换失败：" + String(e.message || e);
   }
   setSourcesBusy(false);
+  pickSending = false;
+  /* 提交期间用户又改了勾选：立刻补发一次，不等整页刷新 */
+  if (pickLatest && pickLatest.join(" ") !== ids.join(" ")) {
+    sendPick();
+    return;
+  }
   await loadSnapshot();
 }
 
@@ -1016,8 +1090,8 @@ async function toggleOptimize(on) {
   const note = $("o-note");
   if (sw) sw.disabled = true;
   note.textContent = on
-    ? "正在开启优选：先按源顺序生效，后台再实测各候选 IP…"
-    : "正在回到默认模式：收敛为单源并重建严格绑定…";
+    ? "正在开启优选：默认选中全部源，后台实测各候选 IP…"
+    : "正在回到默认模式：回退到上次选择的源并重建严格绑定…";
   try {
     const r = await sh(WEB + "/toggle_optimize.sh " + (on ? 1 : 0));
     const out = (r.stdout || "").trim();
@@ -1032,6 +1106,7 @@ async function toggleOptimize(on) {
     if (sw) sw.checked = !on;
   }
   if (sw) sw.disabled = false;
+  lastSourcesSig = "";     /* 强制下一次渲染按新模式重建源列表 */
   await loadSnapshot();
 }
 
@@ -1299,13 +1374,24 @@ function resumeConnectivity() {
   startConnectivity();
 }
 
+/* 页面重新可见（切回应用/解锁后）时刷新首屏数据：
+   后台任务期间 WebUI 可能在后台被暂停，回来后不刷新会一直显示旧状态。 */
+function onResume() {
+  if (document.hidden) return;
+  resumeConnectivity();
+  loadSnapshot();
+  if ($("p-health").classList.contains("on")) loadHealth();
+  if ($("p-access").classList.contains("on")) loadAccess();
+  if ($("p-module").classList.contains("on")) loadModule();
+}
+
 $("conn-refresh").addEventListener("click", startConnectivity);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) pauseConnectivity();
-  else resumeConnectivity();
+  else onResume();
 });
 window.addEventListener("pagehide", pauseConnectivity);
-window.addEventListener("pageshow", resumeConnectivity);
+window.addEventListener("pageshow", onResume);
 renderConnectivity(false, "WebUI 打开时自动测试");
 
 /* ---------- 事件绑定 ---------- */
@@ -1328,7 +1414,7 @@ $("btn-refresh").addEventListener("click", () => {
   loadSnapshot();
 });
 $("btn-update").addEventListener("click", () => runAction("更新", WEB + "/update_async.sh", "act-note"));
-$("btn-remount").addEventListener("click", () => runAction("重新挂载", MOD + "/apply_now.sh", "act-note"));
+$("btn-remount").addEventListener("click", () => runAction("重新挂载", WEB + "/remount.sh", "act-note"));
 $("f-relay").addEventListener("change", () => { if (lastAccess) renderAccess(lastAccess); });
 $("f-limit").addEventListener("change", () => { if (lastAccess) renderAccess(lastAccess); });
 $("m-which").addEventListener("change", loadModule);

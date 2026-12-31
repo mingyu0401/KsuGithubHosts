@@ -358,6 +358,52 @@ func TestRelayBlocksDomainOutsideAllowlist(t *testing.T) {
 	}
 }
 
+// TestRelayRejectsBlockedDomainWithTCPReset 验证被拒绝的域名在真实 TCP 套接字上
+// 收到的是 RST（ECONNRESET）而不是正常关闭（EOF）：去广告模块把域名指到 0.0.0.0 时，
+// 客户端连到本地回环被中继接走，只有立即 RST 才能让它马上回退系统 DNS 而不是等超时。
+func TestRelayRejectsBlockedDomainWithTCPReset(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	relay := &Relay{
+		resolve: func(context.Context, string) ([]net.IP, error) {
+			t.Error("blocked domain must not be resolved")
+			return nil, nil
+		},
+		allowed: NewDomainAllowlist([]string{"github.com"}),
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		relay.handle(conn, 443, true)
+	}()
+
+	client, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Write(buildClientHello(t, "httpdns.bilivideo.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, 16)
+	_, rerr := client.Read(buf)
+	if rerr == nil || errors.Is(rerr, io.EOF) {
+		t.Fatalf("expected TCP reset (ECONNRESET) for blocked domain, got %v", rerr)
+	}
+	<-done
+}
+
 // TestProbeUpstreamRejectsTLSAlert 验证核心修复：节点回 TLS alert 时必须判失败。
 // 实测踩坑：只读 1 个字节就判成功，会让 api.github.com 的节点被当成
 // github.com 的可用节点，浏览器拿到 "Whoa there! invalid request"。
