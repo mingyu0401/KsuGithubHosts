@@ -72,7 +72,7 @@ case "$action" in
     # Use the normal system hosts/resolver and disable proxy configuration.
     # HEAD only, no redirects, normal certificate verification.
     while IFS='|' read -r key url; do
-      "$CURL_BIN" -q --noproxy '*' --silent --head --connect-timeout 4 --max-time 9 \
+      "$CURL_BIN" -q --noproxy '*' --silent --head --connect-timeout 18 --max-time 26 \
         -o /dev/null -w "$key|%{http_code}|%{time_starttransfer}|%{time_total}|%{remote_ip}\n" \
         "$url" > "$dir/$key.result" 2>/dev/null &
       pids="$pids $!"

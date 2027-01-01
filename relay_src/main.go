@@ -61,7 +61,7 @@ const (
 	// 严格绑定模式的单次请求总预算。
 	// 错峰并发竞速（见 dialPinned），总预算覆盖首包 2.5s + flight 1.5s 的最坏单次探测
 	// 再多一轮余量；超过就放弃并返回错误，避免把客户端拖死。
-	pinnedDialBudget     = 12 * time.Second
+	pinnedDialBudget     = 15 * time.Second
 	pinnedAttemptTimeout = 4500 * time.Millisecond
 	// 非优选模式候选地址的错峰间隔：按绑定顺序依次延后启动，
 	// 前一个地址先跑，只有它还没成功才轮到下一个。
@@ -844,7 +844,7 @@ func (r *Relay) handle(client net.Conn, port int, https bool) {
 		_ = upstream.SetDeadline(time.Time{})
 		r.logf("relay %s via %s (non-optimal)", domain, upstream.RemoteAddr())
 		delivered := relayStreams(reader, client, upstream)
-		if ip := upstreamIP(upstream); ip != nil && delivered >= minHealthyUpstreamBytes {
+		if ip := upstreamIP(upstream); ip != nil && delivered >= minHealthyUpstreamBytes && !isHomepage(domain, port) {
 			markGood(net.JoinHostPort(domain, strconv.Itoa(port)), ip)
 		}
 		return
@@ -1221,6 +1221,11 @@ func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, all
 	ctx, cancel := context.WithTimeout(ctx, pinnedDialBudget)
 	defer cancel()
 	healthKey := net.JoinHostPort(domain, strconv.Itoa(port))
+	homepage := isHomepage(domain, port)
+	stagger := pinnedStaggerDelay
+	if homepage {
+		stagger = 200 * time.Millisecond
+	}
 
 	candidates := make([]net.IP, 0, len(ips))
 	for _, ip := range orderPinnedCandidates(healthKey, ips) {
@@ -1243,7 +1248,7 @@ func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, all
 	for index, ip := range candidates {
 		go func(index int, ip net.IP) {
 			if index > 0 {
-				timer := time.NewTimer(time.Duration(index) * pinnedStaggerDelay)
+				timer := time.NewTimer(time.Duration(index) * stagger)
 				select {
 				case <-timer.C:
 				case <-raceCtx.Done():
@@ -1257,6 +1262,12 @@ func dialPinned(ctx context.Context, ips []net.IP, port int, initial []byte, all
 			// TCP 三次握手照常完成，客户端发完 ClientHello 后上游一个字节都不回，
 			// 或者只回 ServerHello 就掐断后续 flight。probeUpstream 会读完
 			// 服务端握手 flight，每个地址的探测共用次级预算。
+			if homepage {
+				if err := verifyHomepageCandidate(raceCtx, healthKey, ip); err != nil {
+					results <- upstreamAttempt{ip: ip, err: err}
+					return
+				}
+			}
 			attemptCtx, cancelAttempt := context.WithTimeout(raceCtx, pinnedAttemptTimeout)
 			conn, err := probeUpstream(attemptCtx, ip, port, initial)
 			cancelAttempt()
@@ -1765,7 +1776,11 @@ func markGood(domain string, ip net.IP) {
 	blacklistMu.Lock()
 	defer blacklistMu.Unlock()
 	key := ipKey(domain, ip)
-	goodIPs[key] = time.Now().Add(goodIPDuration)
+	duration := goodIPDuration
+	if domain == "github.com:443" {
+		duration = 30 * time.Second
+	}
+	goodIPs[key] = time.Now().Add(duration)
 	delete(badIPs, key)
 }
 
