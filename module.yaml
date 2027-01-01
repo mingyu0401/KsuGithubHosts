@@ -1,0 +1,16 @@
+schemaVersion: 1
+id: github_hosts_boost
+name: GitHub Hosts 加速
+summary: 适用于已 Root 的 ARM64 Android 设备，通过 Hosts 与 Go 本地中继改善 GitHub 仓库浏览、图片加载和 Release 下载体验。
+description: module/README.md
+license: AGPL-3.0-only
+homepage: https://github.com/mingyu0401/KsuGithubHosts
+support: https://github.com/mingyu0401/KsuGithubHosts/issues
+tags: [network, hosts, github]
+authors:
+  - name: 明雨MY
+    url: https://github.com/mingyu0401
+compatibility:
+  architectures: [arm64-v8a]
+release:
+  assetPattern: "KsuGithubHosts-*.zip"
