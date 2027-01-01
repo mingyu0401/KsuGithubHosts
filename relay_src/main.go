@@ -571,7 +571,19 @@ func main() {
 	optimizeConcurrency := flag.Int("optimize-concurrency", 6, "how many candidates to measure at once")
 	optimizePort := flag.Int("optimize-port", 443, "port used to measure and verify candidates")
 	allowPrivate := flag.Bool("allow-private", false, "allow private/loopback addresses as upstream")
+	diagnosticsDir := flag.String("diagnostics-dir", "", "module directory for a one-shot diagnostics export")
+	diagnosticsState := flag.String("diagnostics-state", "", "directory containing collected diagnostics snapshots")
+	diagnosticsOutput := flag.String("diagnostics-output", "", "directory for the diagnostics ZIP")
 	flag.Parse()
+
+	if *diagnosticsDir != "" {
+		path, err := exportDiagnostics(*diagnosticsDir, *diagnosticsState, *diagnosticsOutput)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(path)
+		return
+	}
 
 	time.Local = time.FixedZone("CST", 8*60*60)
 	log.SetFlags(log.Ldate | log.Ltime)

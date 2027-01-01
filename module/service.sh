@@ -78,7 +78,8 @@ if [ "$(conf_get MOUNT_ENABLE 1)" = "1" ]; then
   _ctx="$(ls -Z "$MERGED_HOSTS" 2>/dev/null)"
   case "$_ctx" in
     *system_file*)
-      is_our_mount "$_t" || mount_hosts >/dev/null 2>&1
+      # post-fs-data may have mounted before the vhost table was generated.
+      mount_hosts force >/dev/null 2>&1
       ;;
     *)
       log "service 阶段检测到上下文异常，重新生成并挂载"
